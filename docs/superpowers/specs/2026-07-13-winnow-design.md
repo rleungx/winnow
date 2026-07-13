@@ -179,8 +179,10 @@ on a Codex transcript format.
 RoutingPlan
   request_id
   catalog_generation
+  catalog_fingerprint
   catalog_status
   scorer_version
+  calibrator_version (nullable)
   routing_policy_version
   eligible_candidates[]
   rejected_candidates[]
@@ -233,6 +235,9 @@ by an adapter.
 - Moving a Source creates a new Source identity.
 - A host-native Source is marked native for that adapter and delegated back to
   the host instead of being injected again.
+- Scanning is recursive until a directory containing SKILL.md is found. That
+  directory becomes one Skill root and discovery does not recurse into its
+  subtree, preventing overlapping parent and nested bundles.
 
 ### 5.2 Skill location
 
@@ -277,8 +282,9 @@ point to the same artifact.
 1. Same real path: one location.
 2. Same whole-bundle artifact_id: one artifact with multiple locations.
 3. Same Skill name with different artifact_id: conflict group; never merge.
-4. Semantic or lexical near-duplicates: diagnostic only; never merge
-   automatically.
+4. Semantic or lexical near-duplicates, when detected: diagnostic only; never
+   merge automatically. v0.1 requires exact deduplication and name-conflict
+   detection, not semantic duplicate classification.
 
 A bare explicit name that resolves to a conflict group is ambiguous. The user
 must provide a qualified location or Winnow returns the variants without
@@ -295,6 +301,11 @@ silently picking one.
 
 Deleting index.db and rebuilding from the same Sources must reproduce the same
 artifact identities and catalog fingerprint.
+
+index.db maintains its own internal schema version. Parsed records also carry a
+parser version, and future vector records carry a separate embedding/index
+version. A version change rebuilds only the affected derived representation; it
+does not change artifact_id unless file content changed.
 
 ### 6.2 Generations
 
@@ -353,6 +364,12 @@ The v0.1 zero-configuration retriever uses SQLite FTS/BM25. It retrieves an
 internal pool of up to 100 candidates for scoring. This is an efficiency bound,
 not the final candidate count.
 
+FTS stores Skill name, description, headings, and SKILL.md body as separate
+weighted fields. Name and description carry more weight than body text.
+Referenced files, scripts, and assets are not indexed for retrieval in v0.1.
+Field weights are part of scorer_version and are selected on the validation
+split rather than exposed as configuration.
+
 Scoring features include:
 
 - Exact or qualified Skill-name match.
@@ -371,18 +388,24 @@ BM25 and provider scores are not probabilities. Winnow v0.1 exposes a bounded,
 versioned relevance_score from 0 to 1. It must not call the value confidence
 until a calibrator has demonstrated probabilistic calibration on held-out data.
 
-The policy still uses two thresholds:
+The policy uses candidate_threshold and auto_load_threshold. Their values are
+internal versioned defaults, not user configuration, and are selected on the
+validation split:
 
-- candidate_threshold: 0.60 in routing policy v1.
-- auto_load_threshold: 0.90 in routing policy v1.
+- candidate_threshold is chosen to maximize recall while satisfying the
+  candidate precision and no-Skill abstention release gates.
+- auto_load_threshold is the lowest threshold satisfying both the automatic
+  precision and clear single-Skill coverage release gates.
 
-The thresholds are internal versioned defaults, not user configuration.
+The selected values are frozen into routing_policy_version for a release and
+evaluated once on the held-out test split. If no threshold pair satisfies all
+gates, the release is blocked rather than weakening the gates silently.
 
 ### 7.3 Candidate-set semantics
 
 ~~~~text
 eligible =
-  every valid, non-conflicting candidate
+  every valid candidate or conflict group
   whose relevance_score >= candidate_threshold
 ~~~~
 
@@ -393,8 +416,14 @@ There is no semantic "Top 3-5" rule and no maximum-one rule.
 - Every eligible item at or above auto_load_threshold may be delivered directly
   if the adapter supports it and the delivery budget permits.
 - Remaining eligible items are delivered as compact candidates.
+- A conflict group can appear in the candidate manifest, but no member is
+  directly loaded until a qualified source/location resolves the conflict.
 - Exact explicit references bypass relevance thresholds after validation and
   conflict resolution.
+
+A conflict group's relevance is the maximum member relevance. Its manifest
+entry contains the distinct variants and their qualified locations so the host
+does not mistake the group for one merged artifact.
 
 ### 7.4 Delivery budgets
 
@@ -408,13 +437,17 @@ The adapter emits candidates in descending relevance order until the applicable
 budget is exhausted. It records omitted candidates and truncated=true. Budget
 omission does not change which candidates were relevant.
 
+The adapter uses the host tokenizer when available and a conservative estimator
+otherwise. An estimation error may leave budget unused but must never exceed
+the configured delivery budget.
+
 ### 7.5 Abstention
 
 Implicit routing produces no delivery when:
 
 - No result reaches candidate_threshold.
 - The catalog is unusable.
-- All relevant results are invalid or conflicting.
+- All relevant results are invalid or otherwise undeliverable.
 - The latency budget expires before a reliable plan exists.
 
 Winnow never substitutes a merely similar Skill for a missing explicit Skill.
@@ -455,6 +488,8 @@ The Codex integration is packaged as a Plugin containing:
 
 The Plugin does not own the shared index. Plugin-local data contains only
 adapter installation metadata and the Runtime connection information.
+Installation cannot assume that Codex trusts or enables the Hook; doctor reports
+an untrusted or disabled Hook and points to the host's trust flow.
 
 ### 8.2 SessionStart
 
@@ -463,12 +498,13 @@ SessionStart:
 1. Discovers Codex-native Skill roots for the current workspace.
 2. Sends cwd, workspace root, and discovered roots to the runtime.
 3. Connects to or ensures the per-user daemon.
-4. Schedules incremental reconciliation.
+4. Asks the daemon to schedule incremental reconciliation.
 5. Normally writes no model-facing output.
 
 Startup, resume, clear, and compaction can all re-establish the adapter state.
 The design does not depend on a session-end event for cleanup; session hints
-expire by TTL.
+expire by TTL. Background reconciliation belongs to the daemon; the Hook itself
+does not remain active asynchronously.
 
 ### 8.3 UserPromptSubmit
 
@@ -481,9 +517,11 @@ UserPromptSubmit:
 5. Renders a DeliveryPlan into additional developer context.
 6. Exits successfully without stdout on abstention or implicit failure.
 
-The daemon routing target is 300-500 ms. The Hook has a two-second hard timeout.
-It does not use asynchronous Hook execution and does not rely on Hook matcher
-filtering.
+The daemon request has a 500 ms routing budget and is expected to meet the
+200 ms warm-route P95 release gate. The Hook has a two-second hard timeout for
+startup and fallback cases. It does not use asynchronous Hook execution and
+does not rely on Hook matcher filtering. It also assumes no execution order
+relative to other matching Hooks.
 
 ### 8.4 Explicit references
 
@@ -502,6 +540,11 @@ For implicit routing:
   absolute SKILL.md path.
 - relevance_score >= candidate_threshold: compact candidate manifest.
 - lower score or error: no output.
+
+Each compact candidate contains only its name, verified absolute SKILL.md path,
+purpose, matched evidence, and conflict marker. The surrounding instruction
+asks Codex to select all and only applicable entries and read the complete
+SKILL.md before following one. Values are escaped and delimited as data.
 
 Inline delivery includes only SKILL.md plus the verified Skill base path.
 References, scripts, and assets remain path-addressable and lazy.
@@ -530,7 +573,7 @@ strictly reject unknown fields rather than silently ignoring them.
 Adding a Source is the authorization boundary: Winnow may route and deliver
 instructions from that directory. The CLI states this before adding a Source
 and requires confirmation unless the user supplies a non-interactive approval
-flag.
+flag. Manually adding a Source to config.toml is the equivalent authorization.
 
 There are no indexed-but-disabled, trusted, explicit-only, or blocked Source
 states in v0.1. Remove a Source to stop indexing and using it.
@@ -603,7 +646,7 @@ failures may produce one concise diagnostic.
 
 ### 10.4 Privacy
 
-No remote telemetry is sent by default. Local decision records contain:
+v0.1 sends no remote telemetry. Local decision records contain:
 
 - request_id
 - hashed session identifier
@@ -642,7 +685,7 @@ a public, repeatable, multi-label evaluation set containing:
 - Explicit references.
 - Chinese and English prompts.
 - Duplicate and conflicting artifacts.
-- Approximately 10,000 irrelevant distractor Skills.
+- A generated pool of approximately 10,000 irrelevant distractor Skills.
 
 Each example identifies required, acceptable, and forbidden Skills.
 
@@ -659,6 +702,11 @@ Each example identifies required, acceptable, and forbidden Skills.
 
 The benchmark also reports candidate-count distribution so that recall cannot
 be inflated by returning an excessive set.
+
+Candidate-set metrics are calculated from RoutingPlan before delivery-budget
+truncation. Automatic-delivery metrics cover inline and required-path entries.
+Budget omissions are reported separately and cannot hide a routing false
+positive.
 
 ### 11.2 Performance gates
 
