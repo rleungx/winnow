@@ -1,0 +1,768 @@
+# Winnow Design
+
+Status: approved design
+Date: 2026-07-13
+
+## 1. Summary
+
+Winnow is a local-first Skill catalog and routing layer for AI coding agents.
+It watches user-managed Skill directories, maintains a disposable local index,
+selects every Skill whose relevance exceeds a policy threshold, and delivers
+only the useful instructions to the active host.
+
+The first host adapter targets Codex. Host-facing names and interfaces remain
+generic so that later adapters can support other agents without changing the
+catalog, routing, or storage core.
+
+The first release manages only Skills. It does not attempt to manage MCP
+servers, prompts, commands, agents, or general plugin assets.
+
+### 1.1 Problem
+
+Coding agents normally receive metadata for every natively visible Skill.
+Large collections waste context, weaken selection quality, and increase the
+chance that an irrelevant Skill is chosen. Keeping a large collection outside
+the host's native roots avoids the initial context cost, but then requires a
+reliable way to discover and deliver the right instructions for each prompt.
+
+Winnow supplies that missing layer:
+
+1. Observe local Skill directories.
+2. Parse, validate, deduplicate, and index them.
+3. Retrieve and score applicable Skills for a prompt.
+4. Keep all candidates above the relevance threshold.
+5. Deliver them through the best mechanism supported by the host.
+6. Abstain when no result is reliable.
+
+### 1.2 Goals
+
+- Treat the filesystem as the source of truth for Skill content.
+- Detect changes made by editors, scripts, Git, and synchronization tools.
+- Scale to approximately 10,000 deduplicated Skills on a developer laptop.
+- Avoid loading irrelevant Skills.
+- Support zero, one, or multiple applicable Skills for a prompt.
+- Make routing decisions explainable and reproducible.
+- Fail open so Winnow never prevents a normal Codex prompt from running.
+- Keep the core independent of Codex-specific Hook and output formats.
+
+### 1.3 Non-goals
+
+- Remote Skill discovery, installation, or Git synchronization.
+- A Skill marketplace or Web UI.
+- Team or multi-user hosting.
+- Automatic Skill script execution or a script sandbox.
+- Management of non-Skill asset types.
+- Observation of which Skill Codex ultimately used.
+- Strict, instantaneous consistency with every filesystem write.
+
+## 2. Key decisions
+
+- Files are authoritative; the database is derived and rebuildable.
+- A persistent daemon is the fast path; the same application services also
+  support deterministic one-shot CLI execution.
+- Only one process may write the catalog at a time.
+- Exact duplicates collapse; semantic similarity never causes automatic merge.
+- Routing returns a set, not a single mandatory winner.
+- Candidate membership is threshold-based, not fixed Top-K.
+- Delivery budgets may truncate output, but do not redefine relevance.
+- Low-confidence routing abstains.
+- Codex receives injected context, paths, or compact candidates; Winnow does
+  not claim that Codex activated them.
+- Adding a local Source authorizes its Skills for routing and delivery.
+- User configuration contains only Source paths in v0.1.
+
+## 3. Architecture
+
+~~~~text
+Filesystem Sources
+       |
+       v
+Scanner / Watcher ---- Reconciler
+       |                   |
+       +--------+----------+
+                v
+       Catalog Repository
+                |
+                v
+Retriever -> Scorer -> RoutingPlan
+                           |
+                           v
+                    Host Adapter
+                           |
+                           v
+                     DeliveryPlan
+                           |
+                           v
+                          Host
+~~~~
+
+### 3.1 Core domain
+
+The core contains host-neutral types and policies:
+
+- Source and Skill location identity.
+- Parsed Skill artifacts and validation results.
+- Duplicate and conflict groups.
+- Catalog generation and freshness.
+- Retrieval, scoring, thresholds, and abstention.
+- RoutingPlan and delivery-budget inputs.
+
+It has no Codex Hook parsing, plugin layout, stdout rendering, daemon socket,
+or filesystem watcher implementation.
+
+### 3.2 Runtime
+
+The runtime owns I/O and process behavior:
+
+- Filesystem scanning and watching.
+- Incremental reconciliation.
+- SQLite schema and transactions.
+- Full-text indexing.
+- Writer lease and immutable reader snapshots.
+- Daemon lifecycle and local IPC.
+- One-shot CLI fallback.
+- Local diagnostics and logs.
+
+The daemon and CLI call the same application services. They must not implement
+separate indexing or routing semantics.
+
+### 3.3 Host adapters
+
+A Host Adapter:
+
+1. Converts host input into a RoutingRequest.
+2. Declares HostCapabilities.
+3. Converts a RoutingPlan into a DeliveryPlan.
+4. Renders that plan using the host's supported integration.
+
+Codex-specific logic remains in the Codex Adapter. A future adapter can reuse
+the same catalog and router.
+
+### 3.4 Deployment
+
+Winnow ships as one user-facing CLI distribution with an optional persistent
+per-user daemon. The daemon is the normal low-latency path.
+
+- Normal CLI commands connect to the daemon when available.
+- Explicit CLI operations may acquire the writer lease and reconcile in-process
+  when the daemon is unavailable.
+- A prompt Hook may read an existing snapshot as fallback, but never performs a
+  complete rebuild inside the prompt latency budget.
+
+## 4. Public contracts
+
+The contracts are logical schemas; the implementation language may encode them
+using native typed structures.
+
+### 4.1 RoutingRequest
+
+~~~~text
+RoutingRequest
+  request_id
+  adapter_id
+  adapter_version
+  session_id
+  cwd
+  workspace_root
+  prompt
+  explicit_skill_refs[]
+  prior_deliveries[]
+  latency_budget_ms
+~~~~
+
+The host adapter supplies only available information. The core must not depend
+on a Codex transcript format.
+
+### 4.2 RoutingPlan
+
+~~~~text
+RoutingPlan
+  request_id
+  catalog_generation
+  catalog_status
+  scorer_version
+  routing_policy_version
+  eligible_candidates[]
+  rejected_candidates[]
+  abstained
+  reasons[]
+~~~~
+
+Each candidate includes artifact identity, locations, relevance score, matched
+evidence, conflict state, and content size. RoutingPlan means "relevant according
+to the router"; it never means "loaded by the host."
+
+### 4.3 HostCapabilities
+
+~~~~text
+HostCapabilities
+  native_activation
+  developer_context_injection
+  readable_skill_paths
+  activation_observable
+  tool_load
+  max_delivery_tokens
+~~~~
+
+### 4.4 DeliveryPlan
+
+Delivery is a composition rather than one global mode:
+
+~~~~text
+DeliveryPlan
+  inline_instructions[]
+  required_paths[]
+  candidates[]
+  omitted[]
+  truncated
+  activation_observable
+~~~~
+
+This permits one prompt to receive several directly delivered Skills plus
+additional candidates. Omitted candidates remain present in RoutingPlan.
+
+## 5. Catalog and identity
+
+### 5.1 Source
+
+A Source is a user-added local directory or a host-native directory discovered
+by an adapter.
+
+- User configuration stores only the path.
+- source_id is derived from the canonical Source URI.
+- Moving a Source creates a new Source identity.
+- A host-native Source is marked native for that adapter and delegated back to
+  the host instead of being injected again.
+
+### 5.2 Skill location
+
+location_ref is the pair:
+
+~~~~text
+(source_id, normalized_relative_path)
+~~~~
+
+Location owns filesystem facts such as the real path, modification fingerprint,
+readability, and native visibility.
+
+### 5.3 Skill artifact
+
+artifact_id identifies a content revision, not a stable logical Skill:
+
+~~~~text
+artifact_id =
+  hash(hash_policy_version,
+       ordered relative file paths,
+       file bytes)
+~~~~
+
+The bundle includes the Skill directory after applying versioned built-in
+ignore rules for VCS metadata, editor files, caches, and OS artifacts. The hash
+does not include its absolute Source path.
+
+Changing any included file creates a new artifact_id. Multiple locations can
+point to the same artifact.
+
+### 5.4 Symlinks
+
+- Paths are resolved to real paths before location deduplication.
+- Two paths resolving to the same Skill directory collapse to one physical
+  location with multiple aliases.
+- Symlink cycles are invalid.
+- Recursive scanning never follows a link outside the configured Source root.
+- A broken or escaped link is reported and excluded from routing.
+
+### 5.5 Duplicate and conflict rules
+
+1. Same real path: one location.
+2. Same whole-bundle artifact_id: one artifact with multiple locations.
+3. Same Skill name with different artifact_id: conflict group; never merge.
+4. Semantic or lexical near-duplicates: diagnostic only; never merge
+   automatically.
+
+A bare explicit name that resolves to a conflict group is ambiguous. The user
+must provide a qualified location or Winnow returns the variants without
+silently picking one.
+
+## 6. Storage and consistency
+
+### 6.1 Source of truth
+
+- Skill content: local filesystem.
+- Source registration: the small user configuration file.
+- index.db: disposable derived catalog and FTS data.
+- Session delivery hints: in-memory TTL state; losing them is safe.
+
+Deleting index.db and rebuilding from the same Sources must reproduce the same
+artifact identities and catalog fingerprint.
+
+### 6.2 Generations
+
+Every successful update publishes a complete immutable catalog_generation.
+Readers bind to one generation for an entire routing request. They never
+observe half-applied filesystem batches.
+
+Catalog status is internal and observable:
+
+- fresh
+- stale_acceptable
+- reconciling
+- stale_rejected
+- unavailable
+
+Normal routing may use a last known complete snapshot within the internal
+freshness window. Explicit CLI diagnostics can require a fresh reconciliation.
+
+### 6.3 Update flow
+
+1. Watcher receives create, edit, delete, rename, or directory events.
+2. Events are debounced and coalesced.
+3. Affected Skills are rescanned and parsed outside the active generation.
+4. A transaction writes the new artifact/location state and FTS entries.
+5. The runtime atomically publishes the next generation.
+
+Periodic reconciliation compares the filesystem with the catalog and repairs
+missed watcher events. Route-time delivery performs a lightweight existence
+and fingerprint check only for the selected files.
+
+### 6.4 Invalid edits
+
+- While a new revision is still being parsed, readers use the previous complete
+  generation.
+- Once a changed Skill is known to be invalid, its previous content is not
+  delivered as if it were current.
+- The location remains in diagnostics with its parse error.
+- When the file becomes valid again, it re-enters the next generation.
+
+## 7. Retrieval and routing
+
+### 7.1 Pipeline
+
+~~~~text
+Prompt
+  -> explicit-reference resolution
+  -> lexical retrieval pool
+  -> feature scoring
+  -> score normalization/calibration
+  -> threshold filtering
+  -> conflict handling
+  -> RoutingPlan
+~~~~
+
+The v0.1 zero-configuration retriever uses SQLite FTS/BM25. It retrieves an
+internal pool of up to 100 candidates for scoring. This is an efficiency bound,
+not the final candidate count.
+
+Scoring features include:
+
+- Exact or qualified Skill-name match.
+- Name-token and phrase match.
+- Description BM25 score.
+- Prompt/description token overlap.
+- The score margin between nearby results.
+- Duplicate and conflict evidence.
+
+Embedding and reranker interfaces may be added later. Provider failure must
+always fall back to the local lexical pipeline.
+
+### 7.2 Score terminology
+
+BM25 and provider scores are not probabilities. Winnow v0.1 exposes a bounded,
+versioned relevance_score from 0 to 1. It must not call the value confidence
+until a calibrator has demonstrated probabilistic calibration on held-out data.
+
+The policy still uses two thresholds:
+
+- candidate_threshold: 0.60 in routing policy v1.
+- auto_load_threshold: 0.90 in routing policy v1.
+
+The thresholds are internal versioned defaults, not user configuration.
+
+### 7.3 Candidate-set semantics
+
+~~~~text
+eligible =
+  every valid, non-conflicting candidate
+  whose relevance_score >= candidate_threshold
+~~~~
+
+There is no semantic "Top 3-5" rule and no maximum-one rule.
+
+- No eligible result: abstain.
+- One or more eligible results: retain all in RoutingPlan.
+- Every eligible item at or above auto_load_threshold may be delivered directly
+  if the adapter supports it and the delivery budget permits.
+- Remaining eligible items are delivered as compact candidates.
+- Exact explicit references bypass relevance thresholds after validation and
+  conflict resolution.
+
+### 7.4 Delivery budgets
+
+Routing policy v1 uses:
+
+- Manifest budget: 1,000 tokens.
+- Inline-instruction budget: 3,000 tokens.
+- Total delivery budget: 4,000 tokens.
+
+The adapter emits candidates in descending relevance order until the applicable
+budget is exhausted. It records omitted candidates and truncated=true. Budget
+omission does not change which candidates were relevant.
+
+### 7.5 Abstention
+
+Implicit routing produces no delivery when:
+
+- No result reaches candidate_threshold.
+- The catalog is unusable.
+- All relevant results are invalid or conflicting.
+- The latency budget expires before a reliable plan exists.
+
+Winnow never substitutes a merely similar Skill for a missing explicit Skill.
+
+## 8. Codex Adapter
+
+This section reflects documented Codex behavior as of 2026-07-13.
+
+Codex initially receives Skill name, description, and path metadata and loads a
+Skill's full instructions only after selection. A very large native Skill set
+therefore consumes initial context. Winnow keeps the large library outside
+Codex-native roots and leaves only a small user-chosen native set visible.
+
+Current Codex Hooks can add developer context during UserPromptSubmit, but do
+not expose a documented activate_skill operation or reliable activation result.
+The adapter capabilities are therefore:
+
+~~~~text
+native_activation = false
+developer_context_injection = true
+readable_skill_paths = true
+activation_observable = false
+tool_load = false
+~~~~
+
+References:
+
+- https://developers.openai.com/codex/skills
+- https://learn.chatgpt.com/docs/hooks
+
+### 8.1 Packaging
+
+The Codex integration is packaged as a Plugin containing:
+
+- .codex-plugin/plugin.json
+- hooks/hooks.json
+- A small Codex Hook entrypoint.
+
+The Plugin does not own the shared index. Plugin-local data contains only
+adapter installation metadata and the Runtime connection information.
+
+### 8.2 SessionStart
+
+SessionStart:
+
+1. Discovers Codex-native Skill roots for the current workspace.
+2. Sends cwd, workspace root, and discovered roots to the runtime.
+3. Connects to or ensures the per-user daemon.
+4. Schedules incremental reconciliation.
+5. Normally writes no model-facing output.
+
+Startup, resume, clear, and compaction can all re-establish the adapter state.
+The design does not depend on a session-end event for cleanup; session hints
+expire by TTL.
+
+### 8.3 UserPromptSubmit
+
+UserPromptSubmit:
+
+1. Parses prompt, session_id, cwd, and explicit Skill references.
+2. Adds prior deliveries as weak routing hints for continuation prompts.
+3. Requests a RoutingPlan from the daemon.
+4. Uses a short read-only snapshot fallback if the daemon is unavailable.
+5. Renders a DeliveryPlan into additional developer context.
+6. Exits successfully without stdout on abstention or implicit failure.
+
+The daemon routing target is 300-500 ms. The Hook has a two-second hard timeout.
+It does not use asynchronous Hook execution and does not rely on Hook matcher
+filtering.
+
+### 8.4 Explicit references
+
+- A native-visible exact Skill is delegated to Codex; Winnow does not inject it
+  again.
+- A unique catalog-only exact Skill is delivered inline or by required path.
+- A bare conflicting name returns an ambiguity diagnostic.
+- A missing explicit Skill returns a short error and no semantic substitute.
+
+### 8.5 Codex delivery
+
+For implicit routing:
+
+- relevance_score >= auto_load_threshold and content fits: inline SKILL.md.
+- relevance_score >= auto_load_threshold but content is too large: required
+  absolute SKILL.md path.
+- relevance_score >= candidate_threshold: compact candidate manifest.
+- lower score or error: no output.
+
+Inline delivery includes only SKILL.md plus the verified Skill base path.
+References, scripts, and assets remain path-addressable and lazy.
+
+The adapter never mutates Codex Skill directories or creates prompt-time
+symlinks. It records delivered_artifacts, not activated_skills.
+
+## 9. Configuration and user interaction
+
+### 9.1 Configuration
+
+The complete v0.1 user configuration is:
+
+~~~~toml
+[[sources]]
+path = "/path/to/skills"
+
+[[sources]]
+path = "/another/path/to/skills"
+~~~~
+
+There is no user-visible schema version in v0.1. A future incompatible schema
+can introduce schema_version=2; absence means the original schema. Parsers
+strictly reject unknown fields rather than silently ignoring them.
+
+Adding a Source is the authorization boundary: Winnow may route and deliver
+instructions from that directory. The CLI states this before adding a Source
+and requires confirmation unless the user supplies a non-interactive approval
+flag.
+
+There are no indexed-but-disabled, trusted, explicit-only, or blocked Source
+states in v0.1. Remove a Source to stop indexing and using it.
+
+### 9.2 Native Sources
+
+The Codex Adapter discovers Codex-native roots automatically. They do not need
+to appear in user configuration and are delegated to Codex for delivery.
+
+### 9.3 CLI
+
+The minimal interface is:
+
+~~~~text
+winnow init --adapter codex
+winnow source add <path>
+winnow source list
+winnow source remove <path>
+winnow route "<prompt>" --explain
+winnow doctor
+~~~~
+
+After setup, ordinary operation is automatic. Users do not run sync or reindex
+after editing or externally synchronizing Skill files.
+
+### 9.4 Platform directories
+
+Winnow uses the operating system's standard per-user config, data, and runtime
+directories:
+
+- Config: config.toml.
+- Data: index.db and local logs.
+- Runtime: owner-only socket and writer lease.
+
+The shared runtime location is not nested under any host's plugin directory.
+
+## 10. Failure, concurrency, and privacy
+
+### 10.1 Fail-open behavior
+
+~~~~text
+Daemon available
+  -> route using current snapshot
+
+Daemon unavailable
+  -> try existing read-only snapshot
+
+Snapshot unavailable or timeout
+  -> emit nothing
+  -> allow Codex to continue normally
+~~~~
+
+Implicit errors never become model instructions. Explicit external Skill
+failures may produce one concise diagnostic.
+
+### 10.2 Component fallback
+
+- Reranker failure: use pre-rerank ordering.
+- Embedding failure: use BM25/FTS.
+- BM25/FTS or catalog failure: abstain.
+- Database corruption: rebuild from the filesystem.
+- Missing Source: exclude it until it reappears; keep its configuration.
+
+### 10.3 Concurrency
+
+- Many sessions may read one immutable generation concurrently.
+- One process owns the writer lease.
+- Watcher, reconciliation, and one-shot CLI updates use the same write service.
+- No routing path writes into a Source or native host Skill directory.
+
+### 10.4 Privacy
+
+No remote telemetry is sent by default. Local decision records contain:
+
+- request_id
+- hashed session identifier
+- catalog_generation
+- selected artifact IDs
+- relevance scores
+- delivery modes
+- latency
+- rejection or fallback reasons
+
+Full prompts are not persisted by default. route --explain displays the prompt
+only because the user explicitly supplied it for local diagnosis.
+
+### 10.5 Doctor
+
+doctor reports:
+
+- Adapter and Hook installation state.
+- Daemon and catalog availability.
+- Catalog generation and freshness.
+- Last successful reconciliation.
+- Source and valid/invalid Skill counts.
+- Exact duplicates and name conflicts.
+- Recent timeouts and fallback behavior.
+
+## 11. Evaluation
+
+Routing quality is the project's primary differentiator. The repository ships
+a public, repeatable, multi-label evaluation set containing:
+
+- Prompts that need no Skill.
+- Clear single-Skill prompts.
+- Multi-Skill tasks.
+- Similar names with different responsibilities.
+- Ambiguous, short, and continuation prompts.
+- Explicit references.
+- Chinese and English prompts.
+- Duplicate and conflicting artifacts.
+- Approximately 10,000 irrelevant distractor Skills.
+
+Each example identifies required, acceptable, and forbidden Skills.
+
+### 11.1 Release quality gates
+
+| Metric | v0.1 gate |
+|---|---:|
+| Automatic-delivery precision | >= 98% |
+| Candidate-set precision | >= 85% |
+| Candidate-set recall | >= 90% |
+| Correct abstention on no-Skill prompts | >= 95% |
+| Multi-Skill recall | >= 90% |
+| Automatic coverage of clear single-Skill prompts | >= 50% |
+
+The benchmark also reports candidate-count distribution so that recall cannot
+be inflated by returning an excessive set.
+
+### 11.2 Performance gates
+
+With approximately 10,000 deduplicated local Skills:
+
+- Warm route P95: under 200 ms.
+- Total added Codex Hook latency P95: under 500 ms.
+- File change to published generation P95: under 2 seconds.
+- Abstention delivery: exactly zero injected tokens.
+- Every delivery stays within its policy budget.
+
+Results record scorer_version, calibrator_version when present,
+routing_policy_version, and benchmark_version.
+
+## 12. Test strategy
+
+### 12.1 Core unit tests
+
+- Frontmatter and body parsing.
+- Bundle hashing and ignore rules.
+- Path normalization and symlink handling.
+- Exact duplicate and conflict grouping.
+- Scoring, thresholds, multi-Skill sets, and abstention.
+- Delivery-budget truncation.
+
+### 12.2 Filesystem integration tests
+
+- Add, edit, delete, move, and bulk synchronization.
+- Editor-style atomic saves.
+- Broken, cyclic, and escaping symlinks.
+- Invalid SKILL.md revisions.
+- Source disappearance and recovery.
+- Reconciliation after simulated watcher loss.
+
+### 12.3 Runtime tests
+
+- Daemon and one-shot semantic equivalence.
+- Concurrent readers and a single writer.
+- Generation snapshot isolation.
+- Daemon crash recovery.
+- Database deletion and corruption recovery.
+- Deterministic catalog fingerprint after rebuild.
+
+### 12.4 Adapter contract tests
+
+- Codex Hook input conversion.
+- Empty stdout for abstention and implicit failure.
+- Concise explicit errors.
+- Multiple delivered Skills.
+- Additional-context escaping and token budgets.
+- No Source or native-directory writes.
+
+### 12.5 End-to-end tests
+
+Automated tests verify Hook protocol and delivered content. A real Codex smoke
+test verifies compatibility, but does not claim to observe the model's final
+Skill activation because Codex does not expose that signal.
+
+## 13. v0.1 scope and release
+
+v0.1 supports macOS and Linux and includes:
+
+- Local Sources.
+- SKILL.md validation and incremental indexing.
+- Exact deduplication and conflict detection.
+- SQLite FTS/BM25 routing.
+- Daemon and one-shot runtime.
+- Generic adapter contracts.
+- Codex Plugin and Hooks.
+- Explain and doctor commands.
+- Public routing and performance benchmarks.
+
+v0.1 excludes:
+
+- Windows transport and watcher support.
+- Remote synchronization and marketplaces.
+- A Web UI.
+- Team services.
+- Cloud telemetry.
+- Configurable thresholds and policy profiles.
+- Built-in Embedding or reranker providers.
+- Non-Skill asset management.
+- Host activation feedback.
+
+The release is complete only when:
+
+1. init through automatic Codex delivery works end to end.
+2. All quality and performance gates pass.
+3. The catalog rebuilds completely from Sources.
+4. Source directories remain read-only in every test.
+5. Internal failures do not block Codex prompts.
+6. doctor identifies Hook, daemon, Source, and index failures.
+7. Installation and removal are verified on macOS and Linux.
+
+## 14. Future evolution
+
+The following extensions fit the approved boundaries without changing the core
+meaning of existing contracts:
+
+- Additional host adapters with native activation or observable activation.
+- Optional embedding, reranking, and calibrated confidence providers.
+- Windows watcher and IPC implementations.
+- Remote Source providers and an explicit admission/trust workflow.
+- Durable local usage feedback when a host can report activation.
+
+Support for prompts, MCP servers, or other asset types is a separate future
+design. The v0.1 core remains intentionally Skill-specific.
