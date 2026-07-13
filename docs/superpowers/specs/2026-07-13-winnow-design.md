@@ -6,7 +6,7 @@ Date: 2026-07-13
 ## 1. Summary
 
 Winnow is a local-first Skill catalog and routing layer for AI coding agents.
-It discovers host-native Skill directories and watches user-configured
+It mirrors the host's exact native Skill inventory and watches user-configured
 additional directories, maintains a disposable local index, retrieves
 lexically matching Skills, scores every match, retains every eligible Skill
 whose relevance exceeds a policy threshold, and delivers only the useful
@@ -21,12 +21,13 @@ servers, prompts, commands, agents, or general plugin assets.
 
 ### 1.1 Problem
 
-Coding agents normally receive metadata for every natively visible Skill.
-Large collections waste context, weaken selection quality, and increase the
-chance that an irrelevant Skill is chosen. Winnow needs to suppress that
-automatic model-visible catalog where the host permits it, index the same
-native Skills itself, and deliver only the instructions relevant to each
-prompt. Users may add further directories that the host does not discover.
+Coding agents may receive a model-facing catalog containing metadata for their
+natively visible Skills. Large collections waste context, may be truncated by
+the host, weaken selection quality, and increase the chance that an irrelevant
+Skill is chosen. Winnow needs to suppress that automatic catalog where the host
+permits it, index the same native Skills itself, and deliver only the
+instructions relevant to each prompt. Users may add further directories that
+the host does not discover.
 
 Winnow supplies that missing layer:
 
@@ -73,18 +74,20 @@ Winnow supplies that missing layer:
 - Eligible-set membership is threshold-based, not fixed Top-K.
 - The router uses a backend-neutral LexicalIndex; SQLite FTS5 is the v0.1
   implementation.
-- Host-native Sources enter the catalog automatically; user-configured Sources
-  are additive.
-- Host adapters keep native Source eligibility scoped to the current host
-  visibility context.
-- The Codex Adapter suppresses Codex's automatic model-visible Skill catalog
-  and lets Winnow own implicit routing; explicit native invocation remains
-  available.
+- Exact host-native Skills and their supporting Sources enter the catalog
+  automatically; user-configured Sources are additive.
+- Host adapters keep native Skill eligibility and effective invocation policy
+  scoped to an immutable inventory snapshot for the current host context.
+- Once enabled, the Codex Adapter requests suppression of Codex's automatic
+  model-visible Skill catalog and activates Winnow takeover.
+  Because current Hooks cannot observe every effective session override, the
+  design records this as a Codex limitation rather than inventing an effective
+  exposure state. Explicit native invocation remains available.
 - Delivery budgets may truncate output, but do not redefine relevance.
 - Low-confidence routing abstains.
 - Codex receives injected context, paths, or compact candidates; Winnow does
   not claim that Codex activated them.
-- Host-native Sources inherit the host's existing authorization. Adding an
+- Host-native Skills inherit the host's existing authorization. Adding an
   additional local Source authorizes its Skills for routing and delivery.
 - User configuration contains only additional Source paths in v0.1.
 
@@ -148,7 +151,8 @@ separate indexing or routing semantics.
 A Host Adapter:
 
 1. Converts host input into a RoutingRequest.
-2. Provides visibility-scoped snapshots of host-native Sources.
+2. Provides visibility-scoped snapshots of exact host-native Skills and their
+   supporting Sources.
 3. Declares request-scoped HostCapabilities and HostIntegrationState.
 4. Controls automatic host-catalog exposure when supported.
 5. Evaluates invocation policy and path access for candidate locations.
@@ -171,8 +175,9 @@ per-user daemon. The daemon is the normal low-latency path.
 - Normal CLI commands connect to the daemon when available.
 - Explicit CLI operations may acquire the writer lease and reconcile in-process
   when the daemon is unavailable.
-- A prompt Hook may read an existing snapshot as fallback, but never performs a
-  complete rebuild inside the prompt latency budget.
+- A prompt Hook may read an existing catalog generation and immutable host
+  inventory snapshot as fallback, but never performs a complete rebuild inside
+  the prompt latency budget.
 
 ## 4. Public contracts
 
@@ -192,7 +197,9 @@ RoutingRequest
   prompt
   explicit_skill_refs[]
   host_managed_skill_refs[]
-  visible_host_source_ids[]
+  host_inventory_snapshot_id (nullable)
+  host_capabilities
+  host_integration_state
   prior_deliveries[]
   latency_budget_ms
 ~~~~
@@ -202,9 +209,12 @@ on a Codex transcript format. explicit_skill_refs contains references Winnow
 should resolve against its catalog. host_managed_skill_refs contains references
 whose syntax and resolution belong to the host; each carries its prompt span so
 the core can exclude that span from lexical analysis while still routing the
-remaining prompt. visible_host_source_ids is the exact host-native Source set
-eligible for this request. A cataloged host Source that is absent from this set
-is never considered, even if stale index records still exist.
+remaining prompt. host_inventory_snapshot_id names the exact immutable native
+Skill inventory and effective policies eligible for this request. It is opaque
+to the adapter after the runtime creates it. If the identifier is absent,
+expired, or unknown, no host-native location is eligible; configured membership
+continues to work independently. The runtime never substitutes the latest
+snapshot from another context or session.
 
 ### 4.2 RoutingPlan
 
@@ -260,13 +270,21 @@ Request-scoped integration state is separate from capability:
 
 ~~~~text
 HostIntegrationState
-  automatic_catalog_exposure = visible | suppressed | unknown
+  takeover = active | degraded | inactive
+  reasons[]
 ~~~~
 
-Winnow directly delivers implicitly matched host-native Skills only when the
-automatic catalog is suppressed. When it is visible or unknown, the adapter
-delegates native candidates to the host to avoid duplicate instructions;
-configured-only candidates may still be delivered normally.
+active means the adapter is enabled, its Hook and exact inventory are healthy,
+and its supported catalog-suppression control has been applied; Winnow directly
+delivers implicitly matched host-native Skills. Enabling an adapter selects
+active takeover by default. There is no index-only active mode.
+
+degraded means a detectable takeover precondition is broken, such as a disabled
+Hook, a known suppression-config conflict, or incomplete native inventory.
+inactive means the adapter is not enabled. In either state, native candidates
+are not injected by Winnow; configured-only candidates may still be delivered.
+HostIntegrationState describes Winnow's operational state, not an unobservable
+claim about final model context.
 
 Path readability is not a global capability or persistent catalog fact. Before
 placing a location in required_paths or a candidate manifest, the adapter
@@ -305,38 +323,50 @@ additional candidates. delegated_to_host records host-managed references but
 does not claim that the host activated them. Omitted candidates remain present
 in RoutingPlan.
 
-### 4.5 HostSourceSnapshot
+### 4.5 HostInventorySnapshot
 
-An adapter reports the native Source roots visible in one host context:
+An adapter reports the exact native Skills visible in one host context. Source
+entries support discovery, reconciliation, and watcher leasing; they do not
+authorize every Skill below a root:
 
 ~~~~text
-HostSourceSnapshot
+HostInventorySnapshot
+  snapshot_id
   adapter_id
   adapter_version
   host_profile_id
   visibility_context_id
   observed_at
+  host_inventory_revision (nullable)
   sources[]
     source_uri
     root_path
     scope_label
-  skill_policies[]
+  skills[]
+    host_skill_id
     canonical_skill_path
+    source_uri
+    normalized_relative_path
+    scope_label
     explicit = allowed | denied
     implicit = allowed | denied
     reason
 ~~~~
 
-The identifiers are opaque to the core. A snapshot replaces only the previous
-snapshot with the same adapter_id, host_profile_id, and visibility_context_id.
-It never deactivates Sources observed by a different workspace or concurrent
-session. The runtime derives source_id values, reconciles the listed roots, and
-returns their IDs to the adapter for RoutingRequest.visible_host_source_ids.
+host_skill_id is adapter-defined and unique within the host profile; the
+runtime maps each entry to a canonical catalog location. snapshot_id is
+runtime-issued over the normalized immutable snapshot. Publishing a new
+observation creates a new snapshot rather than mutating the old one. A latest
+pointer may advance for the same adapter_id, host_profile_id, and
+visibility_context_id, but concurrent requests bound to the previous snapshot
+retain its exact semantics.
 
-Snapshots expire by TTL and may be garbage-collected, but routing safety does
-not depend on cleanup: each request carries its exact visible host Source set.
-Losing snapshots is safe because SessionStart and UserPromptSubmit can refresh
-them.
+Snapshots expire by TTL and may be garbage-collected. Routing safety does not
+depend on cleanup because a request names one exact snapshot and the runtime
+never falls forward to a different one. Losing or expiring a snapshot makes
+host-native Skills ineligible until SessionStart or UserPromptSubmit refreshes
+it; it never broadens eligibility. Configured Skills remain eligible through
+their independent membership.
 
 ## 5. Catalog and identity
 
@@ -351,8 +381,10 @@ SourceOrigin
   configured
 ~~~~
 
-- Host Adapters discover host-native Sources automatically. Their routing
-  eligibility comes only from the request's visible_host_source_ids.
+- Host Adapters discover host-native Sources automatically for cataloging and
+  watcher management. A native location's routing eligibility comes only from
+  an exact Skill entry in the request's HostInventorySnapshot; Source
+  membership alone never grants eligibility.
 - User configuration stores paths only for additional Sources. Configured
   membership has per-user global scope and applies to every routing request
   until removed.
@@ -402,9 +434,10 @@ point to the same artifact.
 - Symlink cycles are invalid.
 - A configured-only Source never follows a link outside its authorized root.
 - A host-native out-of-root Skill-folder symlink is followed only when the
-  HostInventoryProvider reports its resolved target as a host-visible Source.
-  Winnow retains the alias, indexes the target as the same physical location,
-  and never recursively follows other escaping links.
+  HostInventoryProvider reports that exact Skill and its resolved target in the
+  active HostInventorySnapshot. Winnow retains the alias, indexes the target as
+  the same physical location, and never recursively follows other escaping
+  links.
 - A broken or escaped link is reported and excluded from routing.
 
 ### 5.5 Duplicate and conflict rules
@@ -422,31 +455,33 @@ silently picking one.
 
 ### 5.6 Invocation policy
 
-InvocationPolicy is adapter-specific derived state attached to a Skill
-location, not part of artifact identity:
+InvocationPolicy is adapter-specific, request-effective derived state for a
+Skill location, not part of artifact identity:
 
 ~~~~text
 InvocationPolicy
   adapter_id
   location_ref
+  host_inventory_snapshot_id (nullable)
   explicit = allowed | denied
   implicit = allowed | denied
   reason
 ~~~~
 
-The HostInventoryProvider supplies policies for native locations, and the
-adapter's policy evaluator applies recognized host metadata and configuration
-to configured locations as well. For Codex, enabled=false denies both modes;
-policy.allow_implicit_invocation=false denies only implicit routing. Winnow
-never edits those per-Skill policies.
+The exact HostInventorySnapshot supplies the effective policy for each native
+location in that visibility context. It is not cached globally by Source or by
+canonical path. The adapter's policy evaluator applies recognized host metadata
+and configuration to configured locations as well. For Codex, enabled=false
+denies both modes; policy.allow_implicit_invocation=false denies only implicit
+routing. Winnow never edits those per-Skill policies.
 
 An unresolved native policy is conservatively denied for implicit routing. A
 configured-only location defaults to allowed because adding its Source is an
 explicit authorization, unless recognized Skill metadata or host configuration
-denies it. When the same physical location has both memberships, an applicable
-denial is not bypassed by the configured membership. Policy filtering happens
-before relevance scoring; explicit references bypass thresholds but never a
-policy denial.
+denies it. When the same physical location has both memberships, a denial
+applicable to the current request is not bypassed by configured membership.
+Policy filtering happens before relevance scoring; explicit references bypass
+thresholds but never a policy denial.
 
 ## 6. Storage and consistency
 
@@ -454,14 +489,22 @@ policy denial.
 
 - Skill content: local filesystem.
 - Additional Source registration: the small user configuration file.
-- Host Source visibility: adapter snapshots plus the exact Source IDs on each
-  routing request.
-- index.db: disposable derived catalog and FTS data.
-- Host visibility snapshots and session delivery hints: in-memory TTL state;
-  losing them is safe.
+- Host Skill visibility and effective native policy: immutable
+  HostInventorySnapshots named by routing requests.
+- index.db: disposable derived catalog, FTS data, and immutable
+  HostInventorySnapshot records needed by the read-only fallback.
+- Session delivery hints: in-memory TTL state; losing them affects ranking hints
+  only.
+
+HostInventorySnapshot rows are derived, TTL-scoped data rather than user
+configuration. Persisting them lets a Hook resolve the exact snapshot_id through
+a read-only index.db connection when the daemon is unavailable. Losing the
+database or an expired snapshot narrows native eligibility to zero until the
+adapter republishes an exact inventory; it never falls forward to another
+context.
 
 Deleting index.db and rebuilding from the same filesystem, configured Sources,
-and currently observed HostSourceSnapshots must reproduce the same artifact
+and currently observed HostInventorySnapshots must reproduce the same artifact
 identities and catalog fingerprint.
 
 index.db maintains its own internal schema version. Parsed records also carry a
@@ -531,11 +574,12 @@ eligibility or delivery. v0.1 requires a complete set and implements the
 contract with SQLite FTS5/BM25.
 
 Before lexical lookup, the catalog derives request-eligible locations from the
-union of configured memberships and RoutingRequest.visible_host_source_ids,
-then applies InvocationPolicy. LexicalIndex may return an artifact only when it
-has at least one eligible location. Non-visible locations and denied variants
-never appear in matched evidence, conflict variants, diagnostics for the
-request, or DeliveryPlan.
+union of configured memberships and the exact Skill entries in the
+RoutingRequest's HostInventorySnapshot, then applies request-effective
+InvocationPolicy. LexicalIndex may return an artifact only when it has at least
+one eligible location. A Source entry alone cannot make any location eligible.
+Non-visible locations and denied variants never appear in matched evidence,
+conflict variants, diagnostics for the request, or DeliveryPlan.
 
 For implicit routing, v0.1 scores every artifact returned by the FTS MATCH
 expression; it does not apply a fixed Top-K limit before feature scoring. FTS
@@ -684,9 +728,10 @@ Winnow never substitutes a merely similar Skill for a missing explicit Skill.
 ## 8. Codex Adapter
 
 This section reflects Codex behavior verified as of 2026-07-13. Codex initially
-receives Skill name, description, and path metadata and loads a Skill's full
-instructions only after selection. A very large native Skill set therefore
-consumes initial context.
+receives a size-limited catalog of Skill name, description, and path metadata
+and loads a Skill's full instructions only after selection. A large native Skill
+set therefore consumes initial context and can cause catalog entries to be
+omitted.
 
 Codex CLI 0.144.1 and the referenced upstream implementation support
 skills.include_instructions=false. This suppresses the automatic model-visible
@@ -710,10 +755,21 @@ activation_observable = false
 tool_load = false
 ~~~~
 
+Ordinary Codex Hooks cannot observe the final effective value after every
+profile, project, and command-line override. Winnow therefore does not model or
+claim an effective per-session exposure value. A healthy initialized Codex
+integration reports only the operational state it controls:
+
 ~~~~text
 HostIntegrationState
-  automatic_catalog_exposure = suppressed
+  takeover = active
+  reasons = []
 ~~~~
+
+Enabling the Codex integration means enabling takeover: there is no separate
+"index only" or passive enabled mode. If a takeover precondition is positively
+known to be broken, the integration reports degraded rather than silently
+remaining active.
 
 Codex path access is evaluated for each candidate and request. The adapter does
 not assume that an absolute path outside the workspace is readable merely
@@ -743,7 +799,8 @@ an untrusted or disabled Hook and points to the host's trust flow.
 
 ### 8.2 Catalog takeover and capability probe
 
-Standard takeover sets this Codex user configuration value:
+Enabling the Codex Adapter starts takeover and sets this Codex user
+configuration value:
 
 ~~~~toml
 [skills]
@@ -752,14 +809,19 @@ include_instructions = false
 
 winnow init --adapter codex uses the following order:
 
-1. Detects the Codex installation and builds a native inventory for a controlled
-   visibility context.
+1. Detects the Codex installation and obtains its exact native Skill inventory
+   for a controlled visibility context. For Codex CLI 0.144.1 the primary
+   version-gated integration is the App Server skills/list method. Winnow never
+   reconstructs native eligibility from Source roots or from the possibly
+   truncated model-facing catalog.
 2. Probes skills.include_instructions=false with synthetic local input and
    verifies that the automatic catalog disappears while explicit Skill
    resolution remains available.
-3. Verifies that Winnow can discover every native Source class and effective
-   per-Skill invocation policy the probe sees, including repository, user,
-   admin, system, and installed-plugin Skills.
+3. Verifies that Winnow can map every returned Skill to a canonical path,
+   Source, scope, and effective per-Skill invocation policy, including
+   repository, user, admin, system, and installed-plugin Skills. Host fields not
+   returned by the inventory method may be derived only from the exact reported
+   Skill path with version-gated parity tests.
 4. Installs the Plugin and Hook without changing Skill Sources, then verifies
    that the Hook is enabled and persistently trusted. It stops before the Codex
    config edit if either condition is false.
@@ -767,37 +829,47 @@ winnow init --adapter codex uses the following order:
    permission to update the Codex user configuration.
 6. Records whether skills.include_instructions was absent, true, or false, then
    sets it to false with an atomic, structure-preserving config edit.
-7. Reports that a new Codex session is required; existing model context cannot
-   be retracted.
+7. Marks the adapter as enabled for takeover and reports that a new
+   Codex session is required; existing model context cannot be retracted.
 
-If the behavioral or inventory-coverage probe fails, init leaves Codex
-configuration unchanged and does not activate automatic Hook delivery. The
-standalone catalog and route CLI may still be used. Winnow never falls back to
-editing every Skill or setting allow_implicit_invocation in Skill source files.
+If the behavioral or exact-inventory probe fails, init leaves Codex
+configuration unchanged and does not enable the adapter. The standalone catalog
+and route CLI may still be used. Winnow never falls back to Source-wide native
+eligibility, editing every Skill, or setting allow_implicit_invocation in Skill
+source files.
 
 Adapter state records the exact config edit it owns. Uninstall offers to restore
 the previous value only when the current value still equals Winnow's managed
 value; a later user edit is never overwritten. If the value was already false,
 Winnow records no ownership and does not restore it.
 
-A user-file value alone is not proof of request state because profiles, project
-configuration, or session flags may override it. The adapter reports
-automatic_catalog_exposure=suppressed only when it can establish the effective
-state for that session. Otherwise it reports visible or unknown and uses the
-non-duplicating fallback in section 10.2.
+A user-file value alone is not proof of final model context because profiles,
+project configuration, or session flags may override it. In an ordinary enabled
+session, the adapter verifies its owned value and every static override layer it
+can inspect, then reports takeover=active. If a known override re-enables the
+catalog, the adapter reports takeover=degraded and uses the fallback in section
+10.2. A command-line override that the Hook cannot observe is a documented
+residual duplicate risk; Winnow does not claim a zero-duplicate guarantee for
+arbitrary overridden Codex launches.
 
 ### 8.3 SessionStart
 
 SessionStart:
 
 1. Connects to or ensures the per-user daemon.
-2. Discovers the native Sources visible from cwd and emits a
-   HostSourceSnapshot for the current visibility context.
-3. Sends session_id, cwd, workspace root, adapter metadata, integration state,
-   and the returned visible host Source IDs to the runtime.
+2. Queries the exact native Skills visible from cwd and emits a
+   HostInventorySnapshot containing each Skill's path, Source, scope, and
+   effective invocation policy.
+3. Sends session_id, cwd, workspace root, adapter metadata, capabilities,
+   integration state, and the runtime-issued host_inventory_snapshot_id.
 4. Asks the daemon to schedule incremental reconciliation of native and
    configured Sources.
 5. Normally writes no model-facing output.
+
+The adapter uses Codex's version-negotiated inventory surface as the authority
+for membership. Source discovery is used only to reconcile files and manage
+watchers. It never promotes every directory below a native root, and it never
+parses the initial model-facing Skill list as an inventory API.
 
 Startup, resume, clear, and compaction can all re-establish the adapter state.
 The design does not depend on a session-end event for cleanup; session hints
@@ -809,13 +881,18 @@ does not remain active asynchronously.
 UserPromptSubmit:
 
 1. Parses prompt, session_id, cwd, and explicit Skill references.
-2. Refreshes the current visibility context when cwd or native inventory has
-   changed and includes the exact visible host Source IDs.
+2. Refreshes the exact HostInventorySnapshot when cwd, host inventory, or
+   effective policy has changed and includes its snapshot_id. A missing or
+   expired snapshot makes native locations ineligible for that request.
 3. Adds prior deliveries as weak routing hints for continuation prompts.
 4. Requests a RoutingPlan from the daemon.
 5. Uses a short read-only snapshot fallback if the daemon is unavailable.
 6. Renders a DeliveryPlan into additional developer context.
 7. Exits successfully without stdout on abstention or implicit failure.
+
+Every request also carries the current takeover state and reasons. A successfully
+enabled session is active by default; only a detectable broken precondition
+degrades it.
 
 The daemon request has a 500 ms routing budget and is expected to meet the
 200 ms warm-route P95 release gate. The Hook has a two-second hard timeout for
@@ -835,14 +912,18 @@ relative to other matching Hooks.
 
 ### 8.6 Codex delivery
 
-With automatic_catalog_exposure=suppressed, native and configured Skills use
-the same implicit delivery policy:
+With takeover=active, native and configured Skills use the same implicit
+delivery policy:
 
 - relevance_score >= auto_load_threshold and content fits: inline SKILL.md.
 - relevance_score >= auto_load_threshold, content is too large, and path access
   is readable: required absolute SKILL.md path.
 - relevance_score >= candidate_threshold: compact candidate manifest.
 - lower score or error: no output.
+
+Takeover performs this delivery by default after init. With takeover=degraded
+or inactive, native locations are not injected and only configured-only
+locations use direct delivery.
 
 For implicit routing, approval_required, unreadable, and unknown paths are never
 emitted merely to trigger a new approval or a failed read. The adapter may use
@@ -891,35 +972,38 @@ Source and requires confirmation unless the user supplies a non-interactive
 approval flag. Manually adding an additional Source to config.toml is the
 equivalent authorization.
 
-Host-native Sources require no Winnow configuration or second authorization:
-the host already treats those directories as executable instructions. The
-Codex catalog-exposure edit and its restoration record are adapter state, not
-Winnow routing configuration.
+Host-native Skills require no Winnow configuration or second authorization:
+the host already treats their reported locations as executable instructions.
+The Codex catalog-exposure edit and its restoration record are adapter state,
+not Winnow routing configuration.
 
 Configured memberships have no indexed-but-disabled, trusted, explicit-only,
 or blocked states in v0.1. Remove a configured path to remove that membership.
-Host membership and request eligibility are controlled by adapter visibility,
-not by user-configurable Source states.
+Host membership and request eligibility are controlled by exact adapter
+inventory snapshots, not by user-configurable Source states.
 
-### 9.2 Host-native Source lifecycle
+### 9.2 Host-native Skill lifecycle
 
-The Codex Adapter automatically discovers every native Source class supported
-by its capability probe. System, admin, and user roots normally appear in every
-Codex visibility context. Repository and plugin roots appear only in contexts
-where Codex exposes them. Effective enabled and implicit-invocation policies
-are refreshed with the inventory and enforced by Winnow routing.
+The Codex Adapter automatically obtains every native Skill class supported by
+its exact-inventory probe. System, admin, and user Skills normally appear in
+every Codex visibility context. Repository and plugin Skills appear only in
+contexts where Codex reports them. Effective enabled and implicit-invocation
+policies are refreshed per Skill with the inventory and enforced by Winnow
+routing.
 
 The catalog may retain indexed records after a context expires, but a routing
-request can use only the host Source IDs explicitly visible in that request.
-Consequently, a repository Skill observed by one session cannot leak into a
-session in another repository. Removing a root from one HostSourceSnapshot
-does not affect concurrent contexts that still report it.
+request can use only the exact Skill entries in its named
+HostInventorySnapshot. Consequently, a repository Skill observed by one
+session cannot leak into a session in another repository, even when both
+sessions share the same parent Source. Removing one Skill from a new snapshot
+does not alter immutable snapshots still used by concurrent requests.
 
-The runtime watches a host-only Source while at least one unexpired visibility
-context reports it. When the final context expires, the Source becomes
-immediately ineligible, its watcher may stop, and its derived records may be
-garbage-collected later. Configured membership keeps the Source watched and
-globally eligible independently of host-context leases.
+The runtime watches a host-only Source while at least one unexpired inventory
+snapshot contains a Skill from it. When the final such snapshot expires, all
+host-only Skills from that Source become ineligible, its watcher may stop, and
+derived records may be garbage-collected later. Configured membership keeps the
+Source watched and its valid Skills globally eligible independently of
+host-context leases.
 
 If a user additionally configures a directory that is already native, the same
 canonical source_id gains configured membership. It becomes globally eligible
@@ -929,8 +1013,9 @@ and conflict groups remain unified. source list and explain show both origins.
 Host-native reference syntax remains delegated to Codex and can appear in
 explain output as delegated_to_host. Winnow does not claim that the reference
 resolved or activated. Implicit native matches, by contrast, are ordinary
-Winnow routing candidates because Codex's automatic model-visible catalog is
-suppressed in standard takeover mode.
+Winnow routing candidates whenever takeover=active. Enabling the adapter selects
+active takeover by default and requests suppression of Codex's automatic
+model-visible catalog.
 
 ### 9.3 CLI
 
@@ -973,10 +1058,10 @@ The shared runtime location is not nested under any host's plugin directory.
 
 ~~~~text
 Daemon available
-  -> route using current snapshot
+  -> route using current catalog generation and named inventory snapshot
 
 Daemon unavailable
-  -> try existing read-only snapshot
+  -> try the same immutable snapshots through read-only index.db
 
 Snapshot unavailable or timeout
   -> emit nothing
@@ -987,7 +1072,7 @@ Snapshot unavailable or timeout
 Implicit errors never become model instructions. Explicit external Skill
 failures may produce one concise diagnostic. Fail-open means Winnow never
 blocks the user's prompt; it does not promise implicit Skill fallback after the
-host's automatic catalog has been suppressed.
+host's automatic catalog suppression has been requested.
 
 ### 10.2 Component fallback
 
@@ -997,18 +1082,19 @@ host's automatic catalog has been suppressed.
 - Database corruption: rebuild from the filesystem.
 - Missing configured Source: exclude it until it reappears; keep its
   configuration.
-- Missing host Source: exclude it from the affected visibility context; other
-  contexts remain unchanged.
-- Automatic host catalog visible or unknown: delegate native candidates to the
-  host and continue direct delivery only for configured-only candidates.
+- Missing or expired HostInventorySnapshot: exclude all host-native locations
+  for that request; configured membership and other contexts remain unchanged.
+- Known suppression-config conflict or other takeover-precondition failure:
+  report takeover=degraded, stop host-native injection, and continue direct
+  delivery only for configured-only candidates.
 
 ### 10.3 Concurrency
 
 - Many sessions may read one immutable generation concurrently.
 - One process owns the writer lease.
 - Watcher, reconciliation, and one-shot CLI updates use the same write service.
-- Concurrent visibility contexts share artifacts but not host Source
-  eligibility.
+- Concurrent visibility contexts share artifacts but not host Skill
+  eligibility or effective invocation policy.
 - No routing path writes into a Source or native host Skill directory.
 
 ### 10.4 Privacy
@@ -1032,8 +1118,9 @@ only because the user explicitly supplied it for local diagnosis.
 doctor reports:
 
 - Adapter and Hook installation state.
-- Host catalog-exposure capability, current state, and whether a new session is
-  required.
+- Current takeover state, its reasons, known suppression-config conflicts,
+  whether a new session is required, and the Codex limitation that arbitrary
+  command-line overrides are not observable from the Hook.
 - Native inventory coverage and active visibility contexts.
 - Daemon and catalog availability.
 - Catalog generation and freshness.
@@ -1096,8 +1183,10 @@ part of the catalog.
 
 With approximately 10,000 deduplicated local Skills:
 
-- Automatic host Skill catalog in model context during standard takeover: zero
-  entries and zero tokens.
+- Automatic host Skill catalog in the controlled Codex takeover fixture: zero
+  entries and zero tokens. This gate validates the supported configuration and
+  capability probe; it does not claim visibility into arbitrary unobservable
+  command-line overrides in a live Hook session.
 - Warm route P95: under 200 ms.
 - Total added Codex Hook latency P95: under 500 ms.
 - File change to published generation P95: under 2 seconds.
@@ -1121,6 +1210,10 @@ routing_policy_version, lexical_analyzer_version, and benchmark_version.
 - Exact duplicate and conflict grouping.
 - Adapter-specific explicit and implicit InvocationPolicy filtering.
 - Request-visible location filtering before lexical candidate generation.
+- Exact Skill-level filtering when one native Source contains a mixture of
+  visible, absent, implicit-denied, and explicit-denied Skills.
+- Missing or expired HostInventorySnapshot narrows native eligibility to zero
+  without falling forward to another context's latest snapshot.
 - NFKC normalization, Unicode case folding, and index/query analyzer parity.
 - English word tokens, Han bigrams, mixed-language text, full-width characters,
   identifiers, exact names and phrases, and one-character implicit abstention.
@@ -1142,7 +1235,7 @@ routing_policy_version, lexical_analyzer_version, and benchmark_version.
 - Reconciliation after simulated watcher loss.
 - Configured Source applicability across different workspace roots.
 - Automatic ingestion of system, admin, user, repository, and installed-plugin
-  native Source fixtures.
+  native Skill fixtures and their supporting Sources.
 - Collapse of one canonical directory with native and configured memberships.
 - Visibility-context filtering and expiry without cross-workspace leakage.
 - Native inventory and policy refresh after an adapter_version change.
@@ -1176,11 +1269,16 @@ routing_policy_version, lexical_analyzer_version, and benchmark_version.
   plus restore-before-removal uninstall ordering.
 - Automatic catalog absent while explicit native Skill invocation remains
   available.
-- SessionStart publishes visibility-scoped native Source snapshots.
+- SessionStart publishes immutable, visibility-scoped HostInventorySnapshots
+  containing exact Skill entries and effective policies.
 - Concurrent Codex sessions in different repositories do not exchange native
   Skill paths or metadata.
-- Visible or unknown host catalog delegates native candidates instead of
-  injecting duplicates.
+- Successfully enabled Hook sessions default to takeover=active and route
+  host-native Skills without a second mode switch.
+- A known suppression-config conflict reports takeover=degraded and stops
+  host-native injection.
+- The adapter never claims to observe effective per-session catalog exposure
+  when the Hook does not provide that signal.
 - Per-request readable, approval_required, unreadable, and unknown path
   decisions, including self-contained inline fallback.
 - Additional-context escaping and token budgets.
@@ -1196,7 +1294,7 @@ Skill activation because Codex does not expose that signal.
 
 v0.1 supports macOS and Linux and includes:
 
-- Automatically discovered host-native and user-configured additional local
+- Exact host-native Skill inventories plus user-configured additional local
   Sources.
 - SKILL.md validation and incremental indexing.
 - Exact deduplication and conflict detection.
@@ -1221,11 +1319,12 @@ v0.1 excludes:
 
 The release is complete only when:
 
-1. init suppresses the Codex automatic Skill catalog and automatic Winnow
-   delivery works end to end while explicit native invocation remains usable.
+1. init requests suppression of the Codex automatic Skill catalog, activates
+   Winnow takeover by default, and automatic delivery works end to end while
+   explicit native invocation remains usable.
 2. All quality and performance gates pass.
-3. The catalog rebuilds completely from configured Sources and current native
-   Source snapshots.
+3. The catalog rebuilds completely from configured Sources and current
+   HostInventorySnapshots.
 4. Source directories remain read-only in every test.
 5. Internal failures do not block Codex prompts.
 6. doctor identifies Hook, daemon, Source, and index failures.
@@ -1238,7 +1337,7 @@ meaning of existing contracts:
 
 - Additional host adapters with programmatic or observable activation.
 - Replacement of version-gated native discovery with stable host inventory and
-  catalog-exposure APIs when hosts provide them.
+  effective catalog-exposure APIs when hosts provide them.
 - Alternative LexicalIndex implementations such as Tantivy, admitted only when
   they pass the same routing-quality, latency, generation, and recovery tests.
 - Optional embedding, reranking, and calibrated confidence providers.
