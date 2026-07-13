@@ -7,8 +7,9 @@ Date: 2026-07-13
 
 Winnow is a local-first Skill catalog and routing layer for AI coding agents.
 It watches user-managed Skill directories, maintains a disposable local index,
-selects every Skill whose relevance exceeds a policy threshold, and delivers
-only the useful instructions to the active host.
+retrieves lexically matching Skills, scores every match, retains every eligible
+Skill whose relevance exceeds a policy threshold, and delivers only the useful
+instructions to the active host.
 
 The first host adapter targets Codex. Host-facing names and interfaces remain
 generic so that later adapters can support other agents without changing the
@@ -63,7 +64,10 @@ Winnow supplies that missing layer:
 - Only one process may write the catalog at a time.
 - Exact duplicates collapse; semantic similarity never causes automatic merge.
 - Routing returns a set, not a single mandatory winner.
-- Candidate membership is threshold-based, not fixed Top-K.
+- Lexical candidate generation has no fixed Top-K limit in v0.1.
+- Eligible-set membership is threshold-based, not fixed Top-K.
+- The router uses a backend-neutral LexicalIndex; SQLite FTS5 is the v0.1
+  implementation.
 - Delivery budgets may truncate output, but do not redefine relevance.
 - Low-confidence routing abstains.
 - Codex receives injected context, paths, or compact candidates; Winnow does
@@ -181,9 +185,11 @@ RoutingPlan
   catalog_generation
   catalog_fingerprint
   catalog_status
+  lexical_analyzer_version
   scorer_version
   calibrator_version (nullable)
   routing_policy_version
+  retrieval_truncated
   eligible_candidates[]
   rejected_candidates[]
   abstained
@@ -303,9 +309,10 @@ Deleting index.db and rebuilding from the same Sources must reproduce the same
 artifact identities and catalog fingerprint.
 
 index.db maintains its own internal schema version. Parsed records also carry a
-parser version, and future vector records carry a separate embedding/index
-version. A version change rebuilds only the affected derived representation; it
-does not change artifact_id unless file content changed.
+parser version, lexical records carry lexical_analyzer_version, and future
+vector records carry a separate embedding/index version. A version change
+rebuilds only the affected derived representation; it does not change
+artifact_id unless file content changed.
 
 ### 6.2 Generations
 
@@ -352,7 +359,8 @@ and fingerprint check only for the selected files.
 ~~~~text
 Prompt
   -> explicit-reference resolution
-  -> lexical retrieval pool
+  -> query normalization and lexical analysis
+  -> complete lexical match set
   -> feature scoring
   -> score normalization/calibration
   -> threshold filtering
@@ -360,15 +368,34 @@ Prompt
   -> RoutingPlan
 ~~~~
 
-The v0.1 zero-configuration retriever uses SQLite FTS/BM25. It retrieves an
-internal pool of up to 100 candidates for scoring. This is an efficiency bound,
-not the final candidate count.
+The router depends on a backend-neutral LexicalIndex contract. Given a catalog
+snapshot and analyzed query, LexicalIndex returns a lexical match set, backend
+score evidence, and whether the set is complete; it does not decide threshold
+eligibility or delivery. v0.1 requires a complete set and implements the
+contract with SQLite FTS5/BM25.
+
+For implicit routing, v0.1 scores every artifact returned by the FTS MATCH
+expression; it does not apply a fixed Top-K limit before feature scoring. FTS
+narrows the catalog to lexical matches, so this is not an unconditional scan of
+every artifact.
+
+If a future performance benchmark demonstrates that an operational safety cap
+is necessary, the cap must be derived from the benchmark, frozen into the
+routing policy, and exposed as retrieval_truncated=true whenever reached. A
+truncated RoutingPlan must not claim that it contains the complete eligible
+set. v0.1 does not define or silently apply such a cap.
 
 FTS stores Skill name, description, headings, and SKILL.md body as separate
 weighted fields. Name and description carry more weight than body text.
 Referenced files, scripts, and assets are not indexed for retrieval in v0.1.
 Field weights are part of scorer_version and are selected on the validation
 split rather than exposed as configuration.
+
+Retrieval terminology is precise:
+
+- A lexical match is an artifact returned by FTS before feature scoring.
+- A candidate is a valid lexical match or conflict group that has been scored.
+- An eligible candidate is a candidate at or above candidate_threshold.
 
 Scoring features include:
 
@@ -382,7 +409,43 @@ Scoring features include:
 Embedding and reranker interfaces may be added later. Provider failure must
 always fall back to the local lexical pipeline.
 
-### 7.2 Score terminology
+### 7.2 Lexical analysis
+
+Winnow owns lexical normalization and tokenization instead of relying on
+FTS5's default tokenizer as the retrieval contract. It materializes analyzer
+output into derived FTS shadow fields. Indexed Skill text and prompt queries
+must pass through the same versioned analyzer.
+
+lexical_analyzer_version v1 performs:
+
+1. Unicode NFKC normalization while retaining original text for display and
+   evidence.
+2. Unicode case folding for case-insensitive matching.
+3. Unicode word tokenization for Latin letters, numbers, and other non-Han
+   scripts.
+4. Adjacent bigrams for each contiguous Han-character run of two or more
+   characters.
+5. Composition of those token streams for mixed Chinese, English, paths, and
+   identifiers.
+
+Normalized Skill names and phrases remain available to exact-reference and
+exact-phrase scoring outside the Han bigram stream. General body text does not
+produce Han unigrams: a one-character implicit prompt is too ambiguous for
+reliable Skill routing and normally abstains, while an explicit one-character
+Skill reference still uses exact-reference resolution. v0.1 does not require
+an external language-specific dictionary or user configuration.
+
+For implicit routing, the analyzer deduplicates and escapes query tokens, then
+constructs an OR expression for FTS MATCH. Prompt text is never interpreted as
+raw FTS query syntax. Matching any analyzed token admits an artifact to the
+lexical match set; BM25 and later features determine its rank and eligibility.
+An implicit prompt that produces no searchable token abstains.
+
+Changing lexical_analyzer_version rebuilds only the derived FTS representation.
+It does not change artifact_id. The analyzer version is recorded in benchmark
+results so routing decisions can be reproduced.
+
+### 7.3 Score terminology
 
 BM25 and provider scores are not probabilities. Winnow v0.1 exposes a bounded,
 versioned relevance_score from 0 to 1. It must not call the value confidence
@@ -401,15 +464,18 @@ The selected values are frozen into routing_policy_version for a release and
 evaluated once on the held-out test split. If no threshold pair satisfies all
 gates, the release is blocked rather than weakening the gates silently.
 
-### 7.3 Candidate-set semantics
+### 7.4 Candidate-set semantics
 
 ~~~~text
 eligible =
-  every valid candidate or conflict group
+  every valid candidate or conflict group in the complete lexical match set
   whose relevance_score >= candidate_threshold
 ~~~~
 
 There is no semantic "Top 3-5" rule and no maximum-one rule.
+"Every" refers to all lexical matches, not to artifacts that have no lexical
+match with the prompt. Lexical-retrieval recall measures this boundary before
+feature scoring and threshold filtering.
 
 - No eligible result: abstain.
 - One or more eligible results: retain all in RoutingPlan.
@@ -425,7 +491,7 @@ A conflict group's relevance is the maximum member relevance. Its manifest
 entry contains the distinct variants and their qualified locations so the host
 does not mistake the group for one merged artifact.
 
-### 7.4 Delivery budgets
+### 7.5 Delivery budgets
 
 Routing policy v1 uses:
 
@@ -441,7 +507,7 @@ The adapter uses the host tokenizer when available and a conservative estimator
 otherwise. An estimation error may leave budget unused but must never exceed
 the configured delivery budget.
 
-### 7.5 Abstention
+### 7.6 Abstention
 
 Implicit routing produces no delivery when:
 
@@ -693,6 +759,7 @@ Each example identifies required, acceptable, and forbidden Skills.
 
 | Metric | v0.1 gate |
 |---|---:|
+| Lexical-retrieval recall | >= 95% |
 | Automatic-delivery precision | >= 98% |
 | Candidate-set precision | >= 85% |
 | Candidate-set recall | >= 90% |
@@ -700,13 +767,16 @@ Each example identifies required, acceptable, and forbidden Skills.
 | Multi-Skill recall | >= 90% |
 | Automatic coverage of clear single-Skill prompts | >= 50% |
 
-The benchmark also reports candidate-count distribution so that recall cannot
-be inflated by returning an excessive set.
+The benchmark also reports lexical-match-count and candidate-count
+distributions so that recall cannot be inflated by returning an excessive set.
 
-Candidate-set metrics are calculated from RoutingPlan before delivery-budget
-truncation. Automatic-delivery metrics cover inline and required-path entries.
-Budget omissions are reported separately and cannot hide a routing false
-positive.
+Lexical-retrieval recall is calculated on required Skills for implicit-routing
+examples before feature scoring and threshold filtering; explicit references
+are excluded. Its gate applies independently to the overall, Chinese, and
+English slices. Candidate-set metrics are calculated from RoutingPlan before
+delivery-budget truncation. Automatic-delivery metrics cover inline and
+required-path entries. Budget omissions are reported separately and cannot
+hide a routing false positive.
 
 ### 11.2 Performance gates
 
@@ -718,8 +788,12 @@ With approximately 10,000 deduplicated local Skills:
 - Abstention delivery: exactly zero injected tokens.
 - Every delivery stays within its policy budget.
 
+The performance fixture includes high-frequency prompts whose lexical match set
+approaches the full catalog. This verifies the no-Top-K design under its
+worst-case scoring load rather than only on selective queries.
+
 Results record scorer_version, calibrator_version when present,
-routing_policy_version, and benchmark_version.
+routing_policy_version, lexical_analyzer_version, and benchmark_version.
 
 ## 12. Test strategy
 
@@ -729,6 +803,12 @@ routing_policy_version, and benchmark_version.
 - Bundle hashing and ignore rules.
 - Path normalization and symlink handling.
 - Exact duplicate and conflict grouping.
+- NFKC normalization, Unicode case folding, and index/query analyzer parity.
+- English word tokens, Han bigrams, mixed-language text, full-width characters,
+  identifiers, exact names and phrases, and one-character implicit abstention.
+- FTS query escaping, token deduplication, OR semantics, and empty-token
+  abstention.
+- Complete scoring of every lexical match without a hidden Top-K cutoff.
 - Scoring, thresholds, multi-Skill sets, and abstention.
 - Delivery-budget truncation.
 
@@ -749,6 +829,7 @@ routing_policy_version, and benchmark_version.
 - Daemon crash recovery.
 - Database deletion and corruption recovery.
 - Deterministic catalog fingerprint after rebuild.
+- FTS-only rebuild after lexical_analyzer_version changes.
 
 ### 12.4 Adapter contract tests
 
@@ -772,7 +853,7 @@ v0.1 supports macOS and Linux and includes:
 - Local Sources.
 - SKILL.md validation and incremental indexing.
 - Exact deduplication and conflict detection.
-- SQLite FTS/BM25 routing.
+- SQLite FTS5/BM25 routing with a versioned multilingual lexical analyzer.
 - Daemon and one-shot runtime.
 - Generic adapter contracts.
 - Codex Plugin and Hooks.
@@ -807,6 +888,8 @@ The following extensions fit the approved boundaries without changing the core
 meaning of existing contracts:
 
 - Additional host adapters with native activation or observable activation.
+- Alternative LexicalIndex implementations such as Tantivy, admitted only when
+  they pass the same routing-quality, latency, generation, and recovery tests.
 - Optional embedding, reranking, and calibrated confidence providers.
 - Windows watcher and IPC implementations.
 - Remote Source providers and an explicit admission/trust workflow.
