@@ -53,6 +53,7 @@ Winnow supplies that missing layer:
 - Team or multi-user hosting.
 - Automatic Skill script execution or a script sandbox.
 - Management of non-Skill asset types.
+- Indexing, deduplication, or conflict analysis of host-native Skills.
 - Observation of which Skill Codex ultimately used.
 - Strict, instantaneous consistency with every filesystem write.
 
@@ -68,6 +69,8 @@ Winnow supplies that missing layer:
 - Eligible-set membership is threshold-based, not fixed Top-K.
 - The router uses a backend-neutral LexicalIndex; SQLite FTS5 is the v0.1
   implementation.
+- Host-native discovery remains under host management; only explicitly
+  configured Sources enter the v0.1 catalog.
 - Delivery budgets may truncate output, but do not redefine relevance.
 - Low-confidence routing abstains.
 - Codex receives injected context, paths, or compact candidates; Winnow does
@@ -135,9 +138,10 @@ separate indexing or routing semantics.
 A Host Adapter:
 
 1. Converts host input into a RoutingRequest.
-2. Declares HostCapabilities.
-3. Converts a RoutingPlan into a DeliveryPlan.
-4. Renders that plan using the host's supported integration.
+2. Declares request-scoped HostCapabilities.
+3. Evaluates path access for candidate locations.
+4. Converts a RoutingPlan into a DeliveryPlan.
+5. Renders that plan using the host's supported integration.
 
 Codex-specific logic remains in the Codex Adapter. A future adapter can reuse
 the same catalog and router.
@@ -170,12 +174,17 @@ RoutingRequest
   workspace_root
   prompt
   explicit_skill_refs[]
+  host_managed_skill_refs[]
   prior_deliveries[]
   latency_budget_ms
 ~~~~
 
 The host adapter supplies only available information. The core must not depend
-on a Codex transcript format.
+on a Codex transcript format. explicit_skill_refs contains references Winnow
+should resolve against its catalog. host_managed_skill_refs contains references
+whose syntax and resolution belong to the host; each carries its prompt span so
+the core can exclude that span from lexical analysis while still routing the
+remaining prompt.
 
 ### 4.2 RoutingPlan
 
@@ -204,13 +213,35 @@ to the router"; it never means "loaded by the host."
 
 ~~~~text
 HostCapabilities
-  native_activation
+  host_managed_native_selection
+  programmatic_activation
   developer_context_injection
-  readable_skill_paths
   activation_observable
   tool_load
   max_delivery_tokens
 ~~~~
+
+host_managed_native_selection means the host may independently discover and
+select its own native Skills. programmatic_activation means the adapter has a
+documented operation that can request activation of a specific Skill. These are
+different capabilities and must not be inferred from one another.
+
+Path readability is not a global capability or persistent catalog fact. Before
+placing a location in required_paths or a candidate manifest, the adapter
+evaluates it for the current request:
+
+~~~~text
+PathAccessDecision
+  status = readable | approval_required | unreadable | unknown
+  reason
+~~~~
+
+readable means the host can access the path without a new approval.
+approval_required means access may succeed only after a host approval flow.
+unreadable means path delivery is unavailable. unknown means the adapter cannot
+establish the host's access before delivery and is treated conservatively like
+unreadable for implicit routing. The decision may depend on the host surface,
+sandbox, workspace, execution mode, and concrete real path.
 
 ### 4.4 DeliveryPlan
 
@@ -221,26 +252,29 @@ DeliveryPlan
   inline_instructions[]
   required_paths[]
   candidates[]
+  delegated_to_host[]
   omitted[]
   truncated
   activation_observable
 ~~~~
 
 This permits one prompt to receive several directly delivered Skills plus
-additional candidates. Omitted candidates remain present in RoutingPlan.
+additional candidates. delegated_to_host records host-managed references but
+does not claim that the host activated them. Omitted candidates remain present
+in RoutingPlan.
 
 ## 5. Catalog and identity
 
 ### 5.1 Source
 
-A Source is a user-added local directory or a host-native directory discovered
-by an adapter.
+A Source in v0.1 is a user-added local directory. Host-native visibility alone
+does not make a directory a Source or cause Winnow to index it.
 
 - User configuration stores only the path.
+- Configured Sources have per-user global scope and apply to every routing
+  request until removed.
 - source_id is derived from the canonical Source URI.
 - Moving a Source creates a new Source identity.
-- A host-native Source is marked native for that adapter and delegated back to
-  the host instead of being injected again.
 - Scanning is recursive until a directory containing SKILL.md is found. That
   directory becomes one Skill root and discovery does not recurse into its
   subtree, preventing overlapping parent and nested bundles.
@@ -254,7 +288,8 @@ location_ref is the pair:
 ~~~~
 
 Location owns filesystem facts such as the real path, modification fingerprint,
-readability, and native visibility.
+and readability by the Winnow runtime. Host path access is evaluated per request
+by the adapter and is not persisted as location metadata.
 
 ### 5.3 Skill artifact
 
@@ -532,12 +567,16 @@ not expose a documented activate_skill operation or reliable activation result.
 The adapter capabilities are therefore:
 
 ~~~~text
-native_activation = false
+host_managed_native_selection = true
+programmatic_activation = false
 developer_context_injection = true
-readable_skill_paths = true
 activation_observable = false
 tool_load = false
 ~~~~
+
+Codex path access is evaluated for each candidate and request. The adapter does
+not assume that an absolute path outside the workspace is readable merely
+because the Winnow Hook process can read it.
 
 References:
 
@@ -561,11 +600,11 @@ an untrusted or disabled Hook and points to the host's trust flow.
 
 SessionStart:
 
-1. Discovers Codex-native Skill roots for the current workspace.
-2. Sends cwd, workspace root, and discovered roots to the runtime.
-3. Connects to or ensures the per-user daemon.
-4. Asks the daemon to schedule incremental reconciliation.
-5. Normally writes no model-facing output.
+1. Sends session_id, cwd, workspace root, and adapter metadata to the runtime.
+2. Connects to or ensures the per-user daemon.
+3. Asks the daemon to schedule incremental reconciliation of configured
+   Winnow Sources.
+4. Normally writes no model-facing output.
 
 Startup, resume, clear, and compaction can all re-establish the adapter state.
 The design does not depend on a session-end event for cleanup; session hints
@@ -591,8 +630,10 @@ relative to other matching Hooks.
 
 ### 8.4 Explicit references
 
-- A native-visible exact Skill is delegated to Codex; Winnow does not inject it
-  again.
+- A Codex-native reference such as $name is recorded as a host-managed
+  reference and delegated without catalog resolution or duplicate injection.
+  Its prompt span is excluded from Winnow lexical analysis, while the remaining
+  prompt may still route additional catalog Skills.
 - A unique catalog-only exact Skill is delivered inline or by required path.
 - A bare conflicting name returns an ambiguity diagnostic.
 - A missing explicit Skill returns a short error and no semantic substitute.
@@ -602,15 +643,24 @@ relative to other matching Hooks.
 For implicit routing:
 
 - relevance_score >= auto_load_threshold and content fits: inline SKILL.md.
-- relevance_score >= auto_load_threshold but content is too large: required
-  absolute SKILL.md path.
+- relevance_score >= auto_load_threshold, content is too large, and path access
+  is readable: required absolute SKILL.md path.
 - relevance_score >= candidate_threshold: compact candidate manifest.
 - lower score or error: no output.
 
-Each compact candidate contains only its name, verified absolute SKILL.md path,
-purpose, matched evidence, and conflict marker. The surrounding instruction
-asks Codex to select all and only applicable entries and read the complete
-SKILL.md before following one. Values are escaped and delimited as data.
+For implicit routing, approval_required, unreadable, and unknown paths are never
+emitted merely to trigger a new approval or a failed read. The adapter may use
+inline delivery without a readable base path only for a self-contained artifact
+whose bundle contains SKILL.md and no other included files. Otherwise it records
+the candidate as omitted with the path-access reason. An explicit reference may
+use an approval_required path with a concise notice, but an unreadable or
+unknown path produces a concise explicit error.
+
+Each compact candidate contains only its name, readable verified absolute
+SKILL.md path, purpose, matched evidence, and conflict marker. The surrounding
+instruction asks Codex to select all and only applicable entries and read the
+complete SKILL.md before following one. Values are escaped and delimited as
+data.
 
 Inline delivery includes only SKILL.md plus the verified Skill base path.
 References, scripts, and assets remain path-addressable and lazy.
@@ -644,10 +694,27 @@ flag. Manually adding a Source to config.toml is the equivalent authorization.
 There are no indexed-but-disabled, trusted, explicit-only, or blocked Source
 states in v0.1. Remove a Source to stop indexing and using it.
 
-### 9.2 Native Sources
+### 9.2 Host-native Skills
 
-The Codex Adapter discovers Codex-native roots automatically. They do not need
-to appear in user configuration and are delegated to Codex for delivery.
+Codex-native Skill roots do not automatically become Winnow Sources in v0.1.
+The adapter does not scan or index them merely because Codex can see them, and
+Winnow does not deduplicate or form conflict groups between native and catalog
+Skills. Codex remains responsible for discovering, selecting, and loading its
+native Skills.
+
+Source identity is determined by explicit Winnow configuration, not by an
+immutable property of a filesystem path. If a user explicitly adds a directory
+that Codex can also discover natively, it becomes an ordinary per-user global
+Winnow Source. source add and doctor warn when the Codex Adapter can recognize
+such an overlap, but v0.1 does not promise exhaustive overlap detection or
+deduplication. The recommended layout keeps configured Winnow Sources outside
+host-native roots.
+
+Host-native reference syntax is delegated to Codex and can appear in explain
+output as delegated_to_host, but Winnow does not claim that the reference
+resolved or activated. Not automatically importing native Skills avoids
+cross-workspace visibility leaks and removes any dependency on reproducing
+Codex's evolving Skill-discovery rules.
 
 ### 9.3 CLI
 
@@ -736,6 +803,7 @@ doctor reports:
 - Last successful reconciliation.
 - Source and valid/invalid Skill counts.
 - Exact duplicates and name conflicts.
+- Configured Sources that overlap recognizable host-native roots.
 - Recent timeouts and fallback behavior.
 
 ## 11. Evaluation
@@ -778,6 +846,12 @@ delivery-budget truncation. Automatic-delivery metrics cover inline and
 required-path entries. Budget omissions are reported separately and cannot
 hide a routing false positive.
 
+Host-managed Skill references are excluded from Winnow routing precision and
+recall because Winnow neither resolves nor activates them. The benchmark tests
+only that the adapter delegates them unchanged, excludes their marked spans
+from lexical matching, and can still route additional catalog Skills from the
+remaining prompt.
+
 ### 11.2 Performance gates
 
 With approximately 10,000 deduplicated local Skills:
@@ -808,6 +882,7 @@ routing_policy_version, lexical_analyzer_version, and benchmark_version.
   identifiers, exact names and phrases, and one-character implicit abstention.
 - FTS query escaping, token deduplication, OR semantics, and empty-token
   abstention.
+- Exclusion of host-managed reference spans while routing the remaining prompt.
 - Complete scoring of every lexical match without a hidden Top-K cutoff.
 - Scoring, thresholds, multi-Skill sets, and abstention.
 - Delivery-budget truncation.
@@ -820,6 +895,8 @@ routing_policy_version, lexical_analyzer_version, and benchmark_version.
 - Invalid SKILL.md revisions.
 - Source disappearance and recovery.
 - Reconciliation after simulated watcher loss.
+- Configured Source applicability across different workspace roots.
+- Presence of repository-native Skill roots without catalog ingestion.
 
 ### 12.3 Runtime tests
 
@@ -837,6 +914,14 @@ routing_policy_version, lexical_analyzer_version, and benchmark_version.
 - Empty stdout for abstention and implicit failure.
 - Concise explicit errors.
 - Multiple delivered Skills.
+- Host-managed native selection versus programmatic activation capabilities.
+- Delegation of native references without catalog resolution or injection.
+- SessionStart sends no host-native roots to the runtime.
+- Warning for recognizable configured-Source and host-native-root overlap.
+- Concurrent Codex sessions in different repositories do not exchange native
+  Skill paths or metadata.
+- Per-request readable, approval_required, unreadable, and unknown path
+  decisions, including self-contained inline fallback.
 - Additional-context escaping and token budgets.
 - No Source or native-directory writes.
 
@@ -870,6 +955,7 @@ v0.1 excludes:
 - Configurable thresholds and policy profiles.
 - Built-in Embedding or reranker providers.
 - Non-Skill asset management.
+- Host-native Skill indexing, deduplication, and conflict analysis.
 - Host activation feedback.
 
 The release is complete only when:
@@ -888,6 +974,8 @@ The following extensions fit the approved boundaries without changing the core
 meaning of existing contracts:
 
 - Additional host adapters with native activation or observable activation.
+- Optional host-native catalog integration when a host exposes a stable Skill
+  inventory and visibility API and the adapter defines workspace scoping.
 - Alternative LexicalIndex implementations such as Tantivy, admitted only when
   they pass the same routing-quality, latency, generation, and recovery tests.
 - Optional embedding, reranking, and calibrated confidence providers.
