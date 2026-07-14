@@ -99,7 +99,9 @@ Winnow supplies that missing layer:
   not claim that Codex activated them.
 - A host-managed explicit reference is delegated once and excluded by exact
   normalized name from Winnow's implicit candidates for the same event.
-- At most one Winnow Hook invocation may emit context for one host prompt event.
+- Within one live daemon epoch, at most one Winnow Hook invocation may receive
+  context for one host prompt event. A supported installation still requires
+  exactly one active Winnow handler for each event.
 - A host-native Skill in an eligible complete observation requires no second
   Winnow authorization. Adding an additional local Source authorizes its Skills
   for routing and delivery.
@@ -165,14 +167,16 @@ separate indexing or routing semantics.
 A Host Adapter:
 
 1. Converts host input into an untrusted HostEventRequest.
-2. Provides visibility-scoped snapshots of exact observed host-native Skill
+2. Registers a deterministic, versioned ReferenceParser that the Runtime invokes
+   over raw prompt text.
+3. Provides visibility-scoped snapshots of exact observed host-native Skill
    entries and their supporting Sources.
-3. Declares HostCapabilities and reports request-scoped integration evidence;
+4. Declares HostCapabilities and reports request-scoped integration evidence;
    the Runtime derives HostIntegrationState.
-4. Controls automatic host-catalog exposure when supported.
-5. Evaluates invocation policy and path access for candidate locations.
-6. Converts a RoutingPlan into a DeliveryPlan.
-7. Renders that plan using the host's supported integration.
+5. Controls automatic host-catalog exposure when supported.
+6. Evaluates invocation policy and path access for candidate locations.
+7. Converts a RoutingPlan into a DeliveryPlan.
+8. Renders that plan using the host's supported integration.
 
 HostInventoryProvider and CatalogExposureController are adapter interfaces.
 The core never discovers Codex paths or edits Codex configuration directly.
@@ -219,11 +223,6 @@ HostEventRequest
   cwd
   workspace_root
   prompt
-  explicit_skill_refs[]
-  host_managed_skill_refs[]
-    raw_ref
-    normalized_name
-    prompt_span
   host_capabilities
   latency_budget_ms
 
@@ -249,8 +248,13 @@ AuthorizedRoutingRequest
   latency_budget_ms
 ~~~~
 
-The Host Adapter supplies only HostEventRequest fields available from the stable
-host protocol. The core does not depend on a Codex transcript format.
+The HostEventRequest producer supplies only fields available from the stable host
+protocol. It does not classify prompt text into Winnow-explicit and host-managed
+references. The Runtime invokes the registered, adapter-versioned
+ReferenceParser over the exact prompt bytes and constructs both reference lists,
+including normalized names and prompt spans. A caller cannot change routing by
+placing the same token in a different reference category. The core does not
+depend on a Codex transcript format.
 host_event_id is the host's stable identity for one prompt event; for Codex
 UserPromptSubmit it is turn_id. It is adapter input for duplicate detection, not
 authorization, and the Runtime binds it to the adapter, host instance, and
@@ -259,18 +263,21 @@ unavailable for a turn-scoped Hook.
 
 The Runtime computes normalized_event_fingerprint from adapter identity, host
 instance, hashed session, host_event_id, cwd, workspace root, exact prompt bytes,
-and normalized explicit-reference records. request_id, deadlines, and transport
-metadata are excluded so retries compare equal. Only this fingerprint and the
-single-emitter key are retained in the in-memory TTL claim; the prompt is not
-persisted by that mechanism.
+and the Runtime-derived normalized reference records. request_id, deadlines, and
+transport metadata are excluded so retries compare equal. Only this fingerprint
+and the single-emitter key are retained in the in-memory TTL claim; the prompt is
+not persisted by that mechanism.
 
 explicit_skill_refs contains references Winnow should resolve against its
 catalog. host_managed_skill_refs contains references whose activation syntax
 and resolution belong to the host. Each carries the original reference,
-adapter-normalized exact name, and prompt span. The span is excluded from
-lexical analysis while the remaining prompt may still route other Skills. The
-Runtime recomputes or validates normalized_name and span boundaries with the
-versioned adapter parser; it never trusts a caller-provided exclusion key.
+Runtime-normalized exact name, and prompt span. The span is excluded from lexical
+analysis while the remaining prompt may still route other Skills. Codex v0.1
+classifies every valid $name token as host-managed and defines no Winnow-specific
+explicit-reference syntax in Hook prompt text. Additional configured Skills
+remain available through implicit routing. Other application entry points or
+future adapters may expose explicit references only through their own
+Runtime-validated contract.
 
 The Runtime validates the HostEventRequest and constructs the immutable
 AuthorizedRoutingRequest. It alone supplies session_id_hash,
@@ -281,12 +288,12 @@ It also validates HostCapabilities against the registered adapter version and
 clamps latency and delivery budgets to Runtime policy.
 delegated_reference_exclusions conservatively contains every artifact and
 conflict variant in the request-authorized catalog view whose
-adapter-normalized exact name matches a host-managed reference, plus every
+Runtime-normalized exact name matches a host-managed reference, plus every
 currently eligible alias of those artifacts. These exclusions apply only to
-implicit candidate generation and delivery; an independently qualified Winnow
-explicit reference remains explicit. Deriving an exclusion does not claim that
-the host resolved or activated the reference, and it never exposes a location
-that was otherwise invisible to the request.
+implicit candidate generation and delivery; an explicit reference already
+validated by another Runtime entry point remains explicit. Deriving an exclusion
+does not claim that the host resolved or activated the reference, and it never
+exposes a location that was otherwise invisible to the request.
 
 host_inventory_snapshot_id names one exact immutable observation of native
 Skill membership and policy. It authorizes native routing only when the Runtime
@@ -399,11 +406,10 @@ SessionTakeoverEnrollment
 
 For each adapter and host instance, the adapter advances takeover_generation
 whenever takeover is enabled or re-enabled, its catalog-suppression edit changes,
-an adapter upgrade changes takeover semantics, or recovery from a known exposure
-conflict could leave an old model context with the native catalog. Advancing it
-invalidates every older enrollment. A request is active only when its session
-enrollment names both the current generation and the
-visibility_context_id carried by its HostInventorySnapshot. Losing an
+or recovery from a known exposure conflict could leave an old model context with
+the native catalog. Advancing it invalidates every older enrollment. A request
+is active only when its session enrollment names both the current generation and
+the visibility_context_id carried by its HostInventorySnapshot. Losing an
 enrollment, or observing a different visibility context, narrows the request to
 degraded; the runtime never infers enrollment from global adapter state or
 silently rebinds a session to a new context. takeover_generation is an opaque
@@ -630,6 +636,9 @@ identity.
 
 ### 5.4 Symlinks
 
+This subsection governs Skill and Source paths. Symlinks at a host configuration
+document are governed by the write-safety rule in section 6.1.
+
 - Paths are resolved to real paths before location deduplication.
 - Two paths resolving to the same Skill directory collapse to one
   PhysicalLocation with multiple LocationAliases, even when their source_id or
@@ -710,14 +719,16 @@ explicit references bypass thresholds but never a policy denial.
   a host configuration edit after interruption. It is operational state, not
   user routing configuration. Generation changes invalidate old enrollments. A
   missing or corrupt state file is never reconstructed as active: doctor
-  requires repair/re-init, which creates a new generation, and affected sessions
-  remain degraded.
+  directs the user to rerun init, which re-probes the integration, creates a new
+  generation, and leaves affected sessions degraded until a new startup.
 - Session delivery hints: in-memory TTL state; losing them affects ranking hints
   only.
 - Prompt-event emission claims: in-memory TTL state keyed by adapter, host
-  instance, hashed session, and host event. Losing them requires losing the
-  serving daemon; UserPromptSubmit does not start a replacement daemon, so no
-  second claimant can become authorized within that event.
+  instance, hashed session, and host event. Claims intentionally last only for
+  one daemon lifetime. UserPromptSubmit does not start a replacement daemon, so
+  an ordinary daemon failure emits nothing. v0.1 does not guarantee
+  cross-restart duplicate suppression; init prevents duplicate active Winnow
+  Hooks in supported use.
 
 HostInventorySnapshot rows are derived, TTL-scoped data rather than user
 configuration. Persistence does not prove that a previously observed native
@@ -751,6 +762,19 @@ AdapterTransition
   next_takeover_generation (nullable)
 ~~~~
 
+Before preparing a transition that would write a host document, the adapter uses
+lstat on host_document_path. v0.1 writes only an absent path that it will create
+or an existing regular file; it refuses to replace a symbolic link. The refusal
+happens before the prepared phase and leaves both host configuration and adapter
+state unchanged. The diagnostic asks the user to apply the displayed desired
+value to the link target manually and rerun the initiating command. If the
+effective target value is already desired, the operation may complete a
+state-only transition with host_write_required=false and never replaces the
+link; enable records no ownership of that value. Disable, repair, recovery, and
+uninstall apply the same no-write-through-symlink rule. Host document
+fingerprints include the lstat file type, and the writer rechecks it immediately
+before every replacement.
+
 The single writer first persists prepared with the exact compare value and
 recovery intent plus the before/after document fingerprints. It then rechecks
 the expected document fingerprint and, when host_write_required, performs the
@@ -778,7 +802,8 @@ result, recovery completes the intended state commit. If phase is prepared and
 both match the expected input, recovery cancels an unapplied transition and
 preserves the prior committed state. Any third document or value, including a
 reversal after host_config_applied, is a concurrent user edit: Winnow does not
-overwrite it, reports a configuration conflict, and requires explicit repair.
+overwrite it, reports a configuration conflict, and requires rerunning init for
+enabled takeover or rerunning uninstall for removal.
 After adapter_state_applied, recovery never edits host configuration again; it
 clears a non-uninstall transition or completes idempotent uninstall cleanup as
 applicable. Recovery is idempotent at every phase.
@@ -872,7 +897,8 @@ they never use semantic similarity. If a normalized name has multiple artifacts
 or aliases, all are excluded from implicit routing for that event. This prevents
 a physical artifact from re-entering through configured membership after its
 native alias was delegated. Other prompt text can still retrieve differently
-named Skills, and qualified Winnow explicit references are handled independently.
+named Skills; Runtime-validated explicit references from other application
+entry points are handled independently.
 
 For implicit routing, v0.1 scores every artifact returned by the FTS MATCH
 expression; it does not apply a fixed Top-K limit before feature scoring. FTS
@@ -1118,6 +1144,17 @@ adapter installation metadata and the Runtime connection information.
 Installation cannot assume that Codex trusts or enables the Hook; doctor reports
 an untrusted or disabled Hook and points to the host's trust flow.
 
+adapter_version identifies the Runtime/Adapter contract, not the Winnow package
+version. A compatible package update keeps adapter_version, the Hook definition
+and its current hash, and takeover semantics unchanged. Before replacing files
+in an enabled integration, Winnow verifies those invariants. If an update would
+change the Hook definition hash or takeover semantics, v0.1 refuses the in-place
+update without modifying the active Plugin, Hook, config, or adapter state. The
+supported path is `winnow uninstall --adapter codex`, followed by installing the
+new package and running `winnow init --adapter codex`; the new init performs the
+normal trust probe and creates a fresh takeover generation. v0.1 does not define
+a second Hook slot, automatic re-trust, or an upgrade AdapterTransition.
+
 ### 8.2 Catalog takeover and capability probe
 
 Enabling the Codex Adapter starts takeover and sets this Codex user
@@ -1154,13 +1191,28 @@ winnow init --adapter codex uses the following order:
    standard-launch support envelope, and asks once for permission to update the
    Codex user configuration.
 6. Asks the single writer to persist an enable AdapterTransition containing the
-   exact previous value, desired false value, and a fresh next generation. The
-   writer then applies an atomic, structure-preserving Codex config edit.
+   exact previous value, desired false value, and a fresh next generation. Before
+   preparing a host write, the writer applies section 6.1's regular-file check;
+   a symlink is left untouched and requires a manual target edit followed by
+   another init. The writer otherwise applies an atomic, structure-preserving
+   Codex config edit.
 7. Completes or recovers the transition according to section 6.1. Only the final
    committed state marks the adapter enabled, records edit ownership, publishes
    the fresh takeover_generation, and invalidates older enrollments. Init then
    reports that a new Codex startup session is required because existing model
    context cannot be retracted.
+
+The same init command is the repair entry point for an installed integration.
+It first performs ordinary idempotent transition recovery. A healthy matching
+installation is a no-op and does not advance takeover_generation. If the stored
+transition conflicts with the current host document, init re-runs the capability,
+Hook identity, trust, uniqueness, and config probes, shows the current and desired
+state, and requires fresh permission before the single writer replaces the
+conflicted record with a repair AdapterTransition based on the current exact
+document fingerprint. Repair targets enabled takeover, creates a fresh
+generation, and never writes through a symlink or silently overwrites a changed
+document. An interrupted uninstall is repaired by rerunning uninstall, whose
+target remains removal rather than enabled takeover.
 
 If the behavioral or inventory-observation probe fails, init leaves Codex
 configuration unchanged and does not enable the adapter. The standalone catalog
@@ -1317,18 +1369,20 @@ remain active asynchronously.
 
 UserPromptSubmit:
 
-1. Parses prompt, session_id, turn_id, cwd, and explicit Skill references.
+1. Reads prompt, session_id, turn_id, and cwd without classifying references.
    turn_id becomes HostEventRequest.host_event_id.
 2. Sends one bounded request to the already-running daemon. If the daemon is
    unavailable or times out, the Hook does not read index.db or adapter state,
    produces no RoutingPlan or additional context, and exits successfully.
 3. The daemon validates the HostEventRequest shape, registered adapter version,
-   host-instance binding, reference spans, and event fingerprint, then atomically
+   and host-instance binding, runs the registered ReferenceParser, validates its
+   normalized names and spans, computes the event fingerprint, then atomically
    claims the single-emitter key (adapter_id, host_instance_id, session_id_hash,
    host_event_id) in in-memory TTL state. The first valid claimant may continue;
-   every concurrent or retried duplicate receives duplicate_host_event and empty
-   output. Reuse of a key with a different normalized event fingerprint is an
-   event_identity_conflict and also fails closed with empty output.
+   every concurrent or retried duplicate reaching that serving daemon receives
+   duplicate_host_event and empty output. Reuse of a key with a different
+   normalized event fingerprint is an event_identity_conflict and also fails
+   closed with empty output.
 4. The daemon loads the current committed adapter state and validates the
    session enrollment. A pending transition, missing or older generation, host
    instance mismatch, or visibility-context mismatch sets takeover=degraded and
@@ -1366,26 +1420,31 @@ matcher filtering, or assume an execution order relative to other matching
 Hooks.
 
 The single-emitter claim guarantees at most one model-facing Winnow response for
-one host prompt event during the supported Hook execution window. Its TTL is an
-internal policy that exceeds the Hook's outer deadline plus bounded IPC retry
-and scheduling margin. The daemon cannot observe whether the claiming Hook
+one host prompt event while requests reach the same live daemon epoch. Its TTL
+is an internal policy that exceeds the Hook's outer deadline plus bounded IPC
+retry and scheduling margin. The daemon cannot observe whether the claiming Hook
 ultimately wrote its response, so a claimant that exits after receiving a plan
-may cause no delivery; Winnow accepts that
-fail-open false negative rather than allowing a second Hook to duplicate output.
-UserPromptSubmit never starts a replacement daemon, so a daemon failure cannot
-erase a claim and then authorize a second claimant during the same event.
+may cause no delivery; Winnow accepts that fail-open false negative rather than
+allowing a second Hook served by the same daemon to duplicate output. Claims are
+not restored after daemon restart. Cross-restart duplicate suppression is not a
+v0.1 guarantee; the supported installation instead prevents duplicate active
+Winnow Hooks, and UserPromptSubmit itself never launches a replacement daemon.
 
 ### 8.5 Explicit references
 
-- A Codex-native reference such as $name is recorded as a host-managed
-  reference and delegated without claiming host resolution. Its prompt span is
-  excluded from Winnow lexical analysis. Before implicit lookup, Winnow excludes
-  every exact normalized same-name artifact, conflict variant, and alias, so the
-  remaining prompt cannot inject the delegated Skill again through either native
-  or configured membership. Differently named Skills may still route normally.
-- A unique catalog-only exact Skill is delivered inline or by required path.
-- A bare conflicting name returns an ambiguity diagnostic.
-- A missing explicit Skill returns a short error and no semantic substitute.
+- The Runtime's Codex ReferenceParser treats every valid $name token as a
+  host-managed reference and delegates it without claiming host resolution. Its
+  prompt span is excluded from Winnow lexical analysis. Before implicit lookup,
+  Winnow excludes every exact normalized same-name artifact, conflict variant,
+  and alias, so the remaining prompt cannot inject the delegated Skill again
+  through either native or configured membership. Differently named Skills may
+  still route normally.
+- The Codex Hook defines no Winnow-specific explicit-reference syntax in v0.1.
+  A configured-only Skill is selected through normal implicit retrieval. This
+  avoids guessing whether native $name resolution failed and avoids introducing
+  a second user-facing prompt grammar before there is demonstrated demand.
+- Host-managed references that Codex cannot resolve remain delegated failures;
+  Winnow does not substitute a similarly named configured Skill.
 
 ### 8.6 Codex delivery
 
@@ -1535,6 +1594,11 @@ winnow doctor
 After setup, ordinary operation is automatic. Users do not run sync or reindex
 after editing or externally synchronizing Skill files.
 
+init is idempotent and also repairs an installed adapter toward enabled takeover;
+a healthy integration is unchanged. It is not a second configuration mode.
+uninstall is likewise idempotent and repairs an interrupted uninstall toward
+removal. No separate repair command is needed in v0.1.
+
 uninstall asks the single writer to persist an uninstall AdapterTransition before
 changing host configuration. A pending uninstall immediately suppresses every
 implicit Winnow delivery. The writer compare-restores only a value Winnow owns,
@@ -1542,10 +1606,10 @@ commits the adapter disabled with a fresh invalidating generation, and then
 idempotently removes the Plugin and Hook before clearing the transition. If
 interrupted, startup recovery completes or cancels the transition from its
 durable phase and the observed host document; a concurrent third document or
-value is never overwritten, blocks integration removal, and requires explicit
-repair. When Winnow owns the suppression edit, this ordering lets newly started
-Codex sessions regain the native catalog. An already running session may still
-require restart because its model context cannot be rewritten. Winnow never
+value is never overwritten, blocks integration removal, and requires the user to
+rerun uninstall. When Winnow owns the suppression edit, this ordering lets newly
+started Codex sessions regain the native catalog. An already running session may
+still require restart because its model context cannot be rewritten. Winnow never
 deletes or edits Skill directories or additional Source configuration. source
 remove deletes only configured membership; a directory that remains
 host-visible stays cataloged under its native membership.
@@ -1615,13 +1679,14 @@ host's automatic catalog suppression has been requested.
   takeover=degraded and exclude host-native locations until a new startup
   session enrolls in the current generation and visibility context.
 - Pending or conflicted AdapterTransition: report takeover=degraded and exclude
-  host-native locations until recovery or explicit repair completes; a pending
-  uninstall excludes configured-only delivery too.
+  host-native locations until automatic recovery, rerun init, or rerun uninstall
+  completes; a pending uninstall excludes configured-only delivery too.
 - Known suppression-config conflict or other takeover-precondition failure:
   report takeover=degraded, stop host-native injection, and continue direct
   delivery only for configured-only candidates through a healthy daemon.
 - Duplicate host event, conflicting reuse of a host event identity, or a second
-  Winnow emitter: return empty output and allow the prompt to continue.
+  Winnow emitter reaching the same daemon epoch: return empty output and allow
+  the prompt to continue.
 
 ### 10.3 Concurrency
 
@@ -1641,9 +1706,9 @@ host's automatic catalog suppression has been requested.
   ineligible. A list response can publish only at the epoch it captured, so an
   older in-flight response cannot resurrect invalidated inventory.
 - The daemon atomically grants at most one model-facing Winnow emission claim
-  for each adapter, host instance, hashed session, and host event. Duplicate
-  Hook processes may perform IPC, but only the claimant can receive content to
-  render.
+  for each adapter, host instance, hashed session, and host event during its
+  lifetime. Duplicate Hook processes may perform IPC, but only the claimant can
+  receive content to render from that daemon.
 - Concurrent visibility contexts share artifacts but not host Skill
   eligibility or effective invocation policy.
 - No routing path writes into a Source or native host Skill directory.
@@ -1676,6 +1741,8 @@ doctor reports:
 
 - Adapter and Hook installation state, expected Hook hashes, and duplicate
   active Winnow handlers by context.
+- Whether the Codex config path is absent, a regular file, or a symlink that
+  Winnow will not edit automatically.
 - Current takeover generation and state, pending or conflicted transition,
   session enrollment's generation and visibility context, mismatch reasons,
   known suppression-config conflicts, and whether a new startup session is
@@ -1785,9 +1852,10 @@ routing_policy_version, lexical_analyzer_version, and benchmark_version.
 - Path normalization and symlink handling.
 - PhysicalLocation and LocationAlias identity across overlapping Sources,
   symlink aliases, alias removal, exact duplicate grouping, and conflicts.
-- HostEventRequest cannot supply runtime-owned catalog, authorization,
-  inventory, integration-state, or prior-delivery fields;
-  AuthorizedRoutingRequest can be constructed only after Runtime validation.
+- HostEventRequest cannot supply reference classifications or runtime-owned
+  catalog, authorization, inventory, integration-state, or prior-delivery
+  fields; AuthorizedRoutingRequest can be constructed only after Runtime
+  parsing and validation.
 - Adapter-specific explicit and implicit InvocationPolicy filtering.
 - Request-visible alias filtering before lexical candidate generation.
 - Canonical configured-Source authorization fingerprints: formatting-only
@@ -1814,10 +1882,13 @@ routing_policy_version, lexical_analyzer_version, and benchmark_version.
   identifiers, exact names and phrases, and one-character implicit abstention.
 - FTS query escaping, token deduplication, OR semantics, and empty-token
   abstention.
+- Adapter-versioned ReferenceParser classification and span validation, including
+  rejection of overlapping or out-of-bounds spans and proof that caller input
+  cannot relabel a host-managed reference as Winnow-explicit.
 - Exclusion of host-managed reference spans while routing the remaining prompt,
   plus exact-name exclusion of every delegated artifact, conflict variant, and
-  alias without suppressing differently named Skills or qualified Winnow
-  explicit references.
+  alias without suppressing differently named Skills or Runtime-validated
+  explicit references from other application entry points.
 - Stable normalized_event_fingerprint across retries and differences when any
   semantic event field changes.
 - Complete scoring of every lexical match without a hidden Top-K cutoff.
@@ -1839,6 +1910,9 @@ routing_policy_version, lexical_analyzer_version, and benchmark_version.
   Source-removal and config-deletion revocation, delayed authorization of
   additions until indexing, and fail-closed behavior for unreadable or invalid
   current config.
+- Host-config writes refuse a config.toml symlink without replacing the link or
+  modifying its target; after the user manually sets the target value, init can
+  complete a no-ownership state-only transition.
 - Configured Source applicability across different workspace roots.
 - Automatic ingestion of system, admin, user, repository, and installed-plugin
   native Skill fixtures and their supporting Sources.
@@ -1847,16 +1921,17 @@ routing_policy_version, lexical_analyzer_version, and benchmark_version.
   observed_artifact_id values ineligible before the new revision can route and
   schedule observation refresh for affected contexts.
 - Visibility-context filtering and expiry without cross-workspace leakage.
-- Native inventory and policy refresh after an adapter_version change.
 
 ### 12.3 Runtime tests
 
 - Daemon and explicit one-shot CLI application-service equivalence.
 - Concurrent readers and one writer shared by catalog, adapter-state,
   enrollment, and transition updates.
-- Simultaneous duplicate requests for one host_event_id grant one in-memory
-  single-emitter claim and exactly one non-empty response at most; retries return
-  duplicate_host_event, while different payloads return event_identity_conflict.
+- Simultaneous duplicate requests for one host_event_id served by one daemon
+  grant one in-memory single-emitter claim and exactly one non-empty response at
+  most; retries in that daemon epoch return duplicate_host_event, while different
+  payloads return event_identity_conflict. Claims are scoped to that daemon
+  lifetime.
 - Catalog-generation, configured-authorization, and inventory-snapshot isolation
   across concurrent routing requests.
 - Daemon outage or Hook timeout produces zero implicit delivery for native and
@@ -1879,16 +1954,17 @@ routing_policy_version, lexical_analyzer_version, and benchmark_version.
   leaves inventory_pending, then activates the same enrollment after a complete
   same-context snapshot arrives.
 - Missing or corrupt adapter state never recreates active takeover or reuses a
-  generation; repair creates a new generation and requires a new startup
-  session.
+  generation; rerunning init re-probes the integration, repairs toward enabled
+  takeover with a new generation, and requires a new startup session.
 - Database deletion and corruption recovery.
 - Deterministic catalog fingerprint after rebuild.
 - FTS-only rebuild after lexical_analyzer_version changes.
 
 ### 12.4 Adapter contract tests
 
-- Codex Hook input conversion, including turn_id to host_event_id and exact
-  reference spans.
+- Codex Hook input conversion, including turn_id to host_event_id without
+  adapter-supplied reference classification; the Runtime parser derives exact
+  $name spans.
 - Empty stdout for abstention and implicit failure.
 - Concise explicit errors.
 - Multiple delivered Skills.
@@ -1928,7 +2004,12 @@ routing_policy_version, lexical_analyzer_version, and benchmark_version.
 - Durable Codex config/adapter-state transitions, ownership recording,
   compare-before-restore, takeover-generation advance, older-enrollment
   invalidation, crash recovery, concurrent-user-edit preservation, and
-  new-startup-session notice.
+  new-startup-session notice. A conflicted enable/repair is recoverable by
+  rerunning init with a fresh preview and compare value; an interrupted uninstall
+  is recoverable by rerunning uninstall.
+- Refusal to write through a Codex config symlink during enable, repair,
+  disable, recovery, or uninstall, while accepting an already-desired value as
+  an unowned state-only transition.
 - Refusal to suppress the host catalog while the Hook is disabled, untrusted,
   modified, or duplicated, plus transition-backed restore-before-removal
   uninstall ordering and recovery.
@@ -1953,8 +2034,11 @@ routing_policy_version, lexical_analyzer_version, and benchmark_version.
   and replace the snapshot under the same visibility context, while cwd,
   restart-required configuration, or plugin-state changes create a new context,
   degrade the old session, and never rebind it silently.
-- Re-enable, suppression-conflict recovery, and takeover-affecting adapter
-  upgrades advance the generation and invalidate older sessions.
+- Re-enable and suppression-conflict recovery advance the generation and
+  invalidate older sessions. Compatible package updates preserve adapter_version,
+  Hook hash, and takeover semantics; an incompatible in-place update is refused
+  without changing the active integration, and uninstall followed by init creates
+  a fresh generation.
 - A known suppression-config conflict reports takeover=degraded and stops
   host-native injection.
 - The adapter never claims to observe effective per-session catalog exposure
@@ -1975,9 +2059,9 @@ The end-to-end suite includes:
 - A native $name reference case whose remaining prompt strongly matches the same
   Skill, including a native/configured dual-membership artifact; it verifies
   delegation with zero duplicate Winnow delivery.
-- Two concurrently active Winnow Hook fixtures for one turn_id; the test verifies
-  that at most one receives model-facing content and that init and doctor detect
-  the duplicate installation.
+- Two concurrently active Winnow Hook fixtures for one turn_id against the same
+  daemon; the test verifies that at most one receives model-facing content and
+  that init and doctor detect the unsupported duplicate installation.
 - A cold 10,000-Skill startup whose App Server refresh exceeds the Hook deadline;
   it verifies immediate enrollment with inventory_pending and automatic
   activation of that same session after background completion.
@@ -2009,6 +2093,7 @@ v0.1 excludes:
 - Built-in Embedding or reranker providers.
 - Non-Skill asset management.
 - Host activation feedback.
+- In-place updates that change the Codex Hook definition or takeover semantics.
 
 The release is complete only when:
 
@@ -2022,7 +2107,10 @@ The release is complete only when:
 5. Internal failures do not block Codex prompts.
 6. doctor identifies Hook, daemon, App Server, inventory, transition, config,
    Source, and index failures.
-7. Installation and removal are verified on macOS and Linux.
+7. Installation and removal are verified on macOS and Linux. Compatible package
+   updates preserve adapter_version and Hook hash; incompatible in-place updates
+   are refused without mutating the active integration and use uninstall plus
+   fresh init instead.
 8. No daemonless prompt-Hook path performs implicit routing for either native or
    configured-only Skills from persisted state.
 9. Only sessions enrolled in the current takeover generation and exact
@@ -2030,7 +2118,8 @@ The release is complete only when:
    host-native delivery.
 10. Every enable, disable, repair, and uninstall config/state transition recovers
     idempotently from each crash point and never overwrites a concurrent user
-    edit.
+    edit or replaces a host config symlink; rerunning init and uninstall are the
+    documented repair entry points.
 11. App Server notification, error, exit, version-mismatch, and restart behavior
     pass lifecycle tests without starting inventory work on UserPromptSubmit.
 12. Route-time config verification and source_authorization_fingerprint tests
@@ -2041,9 +2130,10 @@ The release is complete only when:
     indexing, policy bypass, or delivery.
 14. A host-managed explicit reference excludes every exact-name artifact and
     alias from implicit routing for the same event without claiming activation.
-15. Every Codex turn_id produces at most one model-facing Winnow response, even
-    with concurrent or retried Hook invocations, and duplicate active Winnow
-    Hooks block init.
+15. Concurrent or retried Hook invocations for one Codex turn_id receive at most
+    one model-facing Winnow response from the same daemon epoch, and duplicate
+    active Winnow Hooks block init. Cross-daemon restart de-duplication is not a
+    v0.1 release requirement.
 16. App Server epoch races cannot republish an invalidated list response, and a
     native entry cannot apply policy from an observed_artifact_id that differs
     from the routed catalog revision.
@@ -2051,8 +2141,9 @@ The release is complete only when:
     can become active after a complete same-context background observation
     without re-enrollment.
 18. Host adapters can construct only HostEventRequest; tests prove that catalog,
-    authorization, integration-state, inventory, and prior-delivery facts enter
-    routing only through Runtime-created AuthorizedRoutingRequest values.
+    reference classification, authorization, integration-state, inventory, and
+    prior-delivery facts enter routing only through Runtime-created
+    AuthorizedRoutingRequest values.
 
 ## 14. Future evolution
 
