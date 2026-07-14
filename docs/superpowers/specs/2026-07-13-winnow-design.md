@@ -71,7 +71,7 @@ Winnow supplies that missing layer:
 - Files are authoritative; the database is derived and rebuildable.
 - A persistent daemon is the fast path; the same application services also
   support deterministic one-shot CLI execution.
-- Only one process may write the catalog at a time.
+- Only one process may write the catalog or adapter operational state at a time.
 - Exact duplicates collapse; semantic similarity never causes automatic merge.
 - Routing returns a set, not a single mandatory winner.
 - Lexical candidate generation has no fixed Top-K limit in v0.1.
@@ -94,8 +94,9 @@ Winnow supplies that missing layer:
 - Low-confidence routing abstains.
 - Codex receives injected context, paths, or compact candidates; Winnow does
   not claim that Codex activated them.
-- Host-native Skills inherit the host's existing authorization. Adding an
-  additional local Source authorizes its Skills for routing and delivery.
+- A host-native Skill in an eligible complete observation requires no second
+  Winnow authorization. Adding an additional local Source authorizes its Skills
+  for routing and delivery.
 - User configuration contains only additional Source paths in v0.1.
 
 ## 3. Architecture
@@ -147,7 +148,7 @@ The runtime owns I/O and process behavior:
 - Full-text indexing.
 - Writer lease and immutable reader snapshots.
 - Daemon lifecycle and local IPC.
-- One-shot CLI fallback.
+- In-process execution for explicit one-shot CLI operations.
 - Local diagnostics and logs.
 
 The daemon and CLI call the same application services. They must not implement
@@ -158,8 +159,8 @@ separate indexing or routing semantics.
 A Host Adapter:
 
 1. Converts host input into a RoutingRequest.
-2. Provides visibility-scoped snapshots of exact host-native Skills and their
-   supporting Sources.
+2. Provides visibility-scoped snapshots of exact observed host-native Skill
+   entries and their supporting Sources.
 3. Declares request-scoped HostCapabilities and HostIntegrationState.
 4. Controls automatic host-catalog exposure when supported.
 5. Evaluates invocation policy and path access for candidate locations.
@@ -182,9 +183,10 @@ per-user daemon. The daemon is the normal low-latency path.
 - Normal CLI commands connect to the daemon when available.
 - Explicit CLI operations may acquire the writer lease and reconcile in-process
   when the daemon is unavailable.
-- A prompt Hook may read an existing catalog generation and immutable host
-  inventory snapshot as fallback, but never performs a complete rebuild inside
-  the prompt latency budget.
+- A prompt Hook never acquires the writer lease, performs an in-process rebuild,
+  or routes from index.db. If the daemon is unavailable or exceeds the Hook
+  deadline, the Hook emits no implicit delivery and allows the host prompt to
+  continue.
 
 ## 4. Public contracts
 
@@ -205,6 +207,7 @@ RoutingRequest
   explicit_skill_refs[]
   host_managed_skill_refs[]
   host_inventory_snapshot_id (nullable)
+  source_authorization_fingerprint
   host_capabilities
   host_integration_state
   prior_deliveries[]
@@ -222,9 +225,13 @@ only when the adapter also establishes that the request is eligible for takeover
 in that observed context; the identifier alone is not proof that the observation
 came from the live host session. It is opaque to the adapter after the runtime
 creates it. If the identifier is absent, expired, or unknown, no host-native
-location is eligible; configured membership continues to work independently.
+location is eligible; configured membership continues to work independently
+while normal daemon routing has a current valid configuration.
 The runtime never substitutes the latest snapshot from another context or
-session.
+session. source_authorization_fingerprint is attached by the runtime after it
+validates the current configuration; it names the immutable normalized
+configured-Source set for this request and is never supplied by prompt text or
+trusted from a Host Adapter.
 
 ### 4.2 RoutingPlan
 
@@ -233,6 +240,8 @@ RoutingPlan
   request_id
   catalog_generation
   catalog_fingerprint
+  source_authorization_fingerprint
+  host_inventory_snapshot_id (nullable)
   catalog_status
   lexical_analyzer_version
   scorer_version
@@ -245,10 +254,12 @@ RoutingPlan
   reasons[]
 ~~~~
 
-Each candidate includes artifact identity, eligible locations, Source origins,
-effective InvocationPolicy, relevance score, matched evidence, conflict state,
-and content size. RoutingPlan means "relevant according to the router"; it
-never means "loaded by the host."
+source_authorization_fingerprint identifies the normalized configured-Source set
+used for the whole decision; host_inventory_snapshot_id repeats the exact native
+observation, if any. Each candidate includes artifact identity, eligible
+locations, Source origins, effective InvocationPolicy, relevance score, matched
+evidence, conflict state, and content size. RoutingPlan means "relevant according
+to the router"; it never means "loaded by the host."
 
 ### 4.3 HostCapabilities
 
@@ -286,16 +297,18 @@ HostIntegrationState
 
 active means the adapter is enabled, its Hook and inventory observation are
 healthy, its supported catalog-suppression control has been applied, and the
-session has a takeover enrollment for the adapter's current generation; Winnow
-directly delivers implicitly matched host-native Skills. Enabling an adapter
-selects active takeover by default for newly enrolled sessions. There is no
-index-only active mode.
+session has a takeover enrollment for the adapter's current generation and the
+request's exact visibility context; Winnow directly delivers implicitly matched
+host-native Skills. Enabling an adapter selects active takeover by default for
+newly enrolled sessions. There is no index-only active mode.
 
 degraded means a detectable takeover precondition is broken, such as a disabled
-Hook, a known suppression-config conflict, incomplete native inventory, or a
-session that is not enrolled in the current takeover generation. inactive means
-the adapter is not enabled. In either state, native candidates are not injected
-by Winnow; configured-only candidates may still be delivered.
+Hook, a known suppression-config conflict, pending AdapterTransition, incomplete
+native inventory, or a session that is not enrolled in the current takeover
+generation and visibility context. Host-native candidates are not injected in
+this state; configured-only candidates may still be delivered while the daemon
+is healthy, except during an uninstall transition. inactive means the adapter is
+not enabled and its Hook performs no implicit delivery.
 HostIntegrationState describes Winnow's operational state, not an unobservable
 claim about final model context.
 
@@ -308,6 +321,7 @@ SessionTakeoverEnrollment
   host_instance_id
   session_id_hash
   takeover_generation
+  visibility_context_id
   established_at
   start_source
 ~~~~
@@ -317,10 +331,13 @@ whenever takeover is enabled or re-enabled, its catalog-suppression edit changes
 an adapter upgrade changes takeover semantics, or recovery from a known exposure
 conflict could leave an old model context with the native catalog. Advancing it
 invalidates every older enrollment. A request is active only when its session
-enrollment names the current generation. Losing an enrollment narrows the
-request to degraded; it never causes the runtime to infer enrollment from global
-adapter state. takeover_generation is an opaque unique token rather than a
-counter that could be accidentally reused after state loss.
+enrollment names both the current generation and the
+visibility_context_id carried by its HostInventorySnapshot. Losing an
+enrollment, or observing a different visibility context, narrows the request to
+degraded; the runtime never infers enrollment from global adapter state or
+silently rebinds a session to a new context. takeover_generation is an opaque
+unique token rather than a counter that could be accidentally reused after state
+loss.
 
 Path readability is not a global capability or persistent catalog fact. Before
 placing a location in required_paths or a candidate manifest, the adapter
@@ -373,8 +390,13 @@ HostInventorySnapshot
   host_instance_id
   visibility_context_id
   observation_scope = session_exact | adapter_observed
+  coverage = complete | partial
   observed_at
   host_inventory_revision (nullable)
+  inventory_errors[]
+    path
+    kind = invalid_skill | inaccessible_scope | provider_failure | unknown
+    message
   sources[]
     source_uri
     root_path
@@ -393,9 +415,11 @@ HostInventorySnapshot
 host_instance_id identifies one resolved host installation and home/config
 root. visibility_context_id is a deterministic fingerprint of the observation
 inputs the adapter can actually reproduce, such as host version, cwd, observable
-static configuration layers, and plugin state. host_skill_id is adapter-defined
-and unique within that context; the runtime maps each entry to a canonical
-catalog location.
+Skill-, policy-, catalog-, and plugin-affecting static configuration, and the
+installed/enabled plugin set. It does not include live Skill content revisions,
+which produce replacement snapshots within the same context. host_skill_id is
+adapter-defined and unique within that context; the runtime maps each entry to a
+canonical catalog location.
 
 session_exact means the host inventory API is bound to the same live session as
 the routing request and covers its effective Skill configuration.
@@ -403,6 +427,13 @@ adapter_observed means the adapter queried a separate, reproducible visibility
 context; the entries are exact for that observation but are not claimed to be
 the live session's exact inventory. An adapter_observed snapshot must never be
 silently promoted to session_exact.
+
+complete means the provider enumerated every applicable scope and any reported
+errors are localized invalid Skills that the host itself excluded. partial means
+a scope, root, provider operation, or unclassified error may have hidden Skill
+entries. A partial snapshot may support diagnostics and background indexing but
+never authorizes host-native routing. Error classification is version-gated and
+conservative: an unknown error makes coverage partial.
 
 snapshot_id is runtime-issued over the normalized immutable snapshot.
 Publishing a new observation creates a new snapshot rather than mutating the old
@@ -413,9 +444,10 @@ retain its exact semantics.
 Snapshots expire by TTL and may be garbage-collected. Routing safety does not
 depend on cleanup because a request names one exact snapshot and the runtime
 never falls forward to a different one. Losing or expiring a snapshot makes
-host-native Skills ineligible until SessionStart or UserPromptSubmit refreshes
-it; it never broadens eligibility. Configured Skills remain eligible through
-their independent membership.
+host-native Skills ineligible until the daemon publishes a fresh, complete
+observation for the enrollment's same visibility context; it never broadens
+eligibility. Configured Skills remain independently eligible only through a
+healthy daemon using the current valid configuration.
 
 ## 5. Catalog and identity
 
@@ -539,31 +571,90 @@ thresholds but never a policy denial.
 ### 6.1 Source of truth
 
 - Skill content: local filesystem.
-- Additional Source registration: the small user configuration file.
+- Additional Source registration: the small user configuration file. The
+  normalized per-request authorization set is derived from that file, never from
+  index.db.
 - Observed host Skill visibility and native policy: immutable
   HostInventorySnapshots named by routing requests.
 - index.db: disposable derived catalog, FTS data, and immutable
   HostInventorySnapshot records used by normal daemon routing, rebuild, and
-  diagnostics. Persisted snapshots never authorize native routing in the
-  daemonless read-only fallback.
+  diagnostics. Prompt Hooks never use persisted catalog or inventory records for
+  daemonless routing.
 - Adapter installation/config-edit ownership, takeover generation, and
   SessionTakeoverEnrollment records: a small owner-only, atomically replaced
   adapter-state file keyed by adapter, host instance, and hashed session
-  identifier. It is operational state, not user routing configuration.
-  Generation changes invalidate old enrollments. A missing or corrupt state file
-  is never reconstructed as active: doctor requires repair/re-init, which creates
-  a new generation, and affected sessions remain degraded.
+  identifier. It also stores any prepared AdapterTransition needed to reconcile
+  a host configuration edit after interruption. It is operational state, not
+  user routing configuration. Generation changes invalidate old enrollments. A
+  missing or corrupt state file is never reconstructed as active: doctor
+  requires repair/re-init, which creates a new generation, and affected sessions
+  remain degraded.
 - Session delivery hints: in-memory TTL state; losing them affects ranking hints
   only.
 
 HostInventorySnapshot rows are derived, TTL-scoped data rather than user
 configuration. Persistence does not prove that a previously observed native
-policy is still current. When the daemon is unavailable, the read-only path may
-use the last complete catalog generation for configured-only locations but sets
-native eligibility to zero even if an unexpired HostInventorySnapshot is stored.
-Losing the database or an expired snapshot likewise narrows native eligibility
-to zero until the adapter publishes a fresh observation through the daemon; it
-never falls forward to another context.
+policy or configured Source authorization is still current. When the daemon is
+unavailable, the Hook performs no implicit routing even if a complete catalog
+generation or unexpired HostInventorySnapshot is stored. Losing the database or
+an expired snapshot likewise narrows native eligibility to zero until the
+adapter publishes a fresh observation through the daemon; it never falls
+forward to another context.
+
+Host configuration edits and adapter state cannot be committed in one filesystem
+transaction, so every enable, disable, repair, and uninstall operation uses a
+durable transition record:
+
+~~~~text
+AdapterTransition
+  transition_id
+  adapter_id
+  host_instance_id
+  operation = enable | disable | repair | uninstall
+  phase = prepared | host_config_applied | adapter_state_applied |
+          integration_removed
+  host_write_required
+  host_document_path
+  host_key_path
+  expected_host_value
+  desired_host_value
+  expected_host_document_fingerprint
+  desired_host_document_fingerprint
+  previous_takeover_generation (nullable)
+  next_takeover_generation (nullable)
+~~~~
+
+The single writer first persists prepared with the exact compare value and
+recovery intent plus the before/after document fingerprints. It then rechecks
+the expected document fingerprint and, when host_write_required, performs the
+structure-preserving edit by atomic file replacement. It records
+host_config_applied, commits the intended adapter state together with
+adapter_state_applied, and clears the transition for non-uninstall operations.
+For uninstall, it idempotently removes the Plugin and Hook, records
+integration_removed, and only then clears the transition. A failed compare is a
+concurrent-edit conflict and performs no host write. While any transition is
+pending, takeover is degraded and no host-native Skill is injected; a pending
+uninstall suppresses configured-only delivery as well.
+
+Every durable replacement writes a same-directory temporary file with preserved
+permissions, flushes its contents, atomically renames it, and flushes the parent
+directory. The prepared adapter-state record is durable before the host config
+write; the host config replacement is durable before host_config_applied; and
+the final adapter state is durable before integration removal. This ordering is
+required on every supported platform rather than delegated to best-effort file
+writes.
+
+On writer startup, recovery before adapter_state_applied compares the actual host
+document and target value with the durable transition. If host_write_required is
+false, recovery completes the state-only operation. If both match the desired
+result, recovery completes the intended state commit. If phase is prepared and
+both match the expected input, recovery cancels an unapplied transition and
+preserves the prior committed state. Any third document or value, including a
+reversal after host_config_applied, is a concurrent user edit: Winnow does not
+overwrite it, reports a configuration conflict, and requires explicit repair.
+After adapter_state_applied, recovery never edits host configuration again; it
+clears a non-uninstall transition or completes idempotent uninstall cleanup as
+applicable. Recovery is idempotent at every phase.
 
 Deleting index.db and rebuilding from the same filesystem, configured Sources,
 and currently observed HostInventorySnapshots must reproduce the same artifact
@@ -578,8 +669,9 @@ artifact_id unless file content changed.
 ### 6.2 Generations
 
 Every successful update publishes a complete immutable catalog_generation.
-Readers bind to one generation for an entire routing request. They never
-observe half-applied filesystem batches.
+Readers bind to one generation, one immutable configured-Source authorization
+set, and one named host inventory snapshot for an entire routing request. They
+never observe half-applied filesystem or authorization updates.
 
 Catalog status is internal and observable:
 
@@ -636,10 +728,11 @@ eligibility or delivery. v0.1 requires a complete set and implements the
 contract with SQLite FTS5/BM25.
 
 Before lexical lookup, the catalog derives request-eligible locations from the
-union of configured memberships and the exact Skill entries in the
-RoutingRequest's HostInventorySnapshot, then applies request-effective
+union of currently authorized configured memberships and the exact Skill entries
+in the RoutingRequest's HostInventorySnapshot, then applies request-effective
 InvocationPolicy. LexicalIndex may return an artifact only when it has at least
-one eligible location. A Source entry alone cannot make any location eligible.
+one eligible location. A host-origin Source entry alone cannot make a native
+location eligible; configured membership is itself the separate authorization.
 Non-visible locations and denied variants never appear in matched evidence,
 conflict variants, diagnostics for the request, or DeliveryPlan.
 
@@ -826,10 +919,11 @@ exposure value for Codex 0.144.1.
 
 Codex snapshots use observation_scope=adapter_observed. host_instance_id binds
 the resolved Codex binary identity and version to CODEX_HOME.
-visibility_context_id fingerprints that instance, cwd, static configuration
-layers visible to the version-matched App Server, and observed plugin state. The
-snapshot is exact for those inputs, not for unobservable state in the triggering
-Codex process.
+visibility_context_id fingerprints that instance, cwd, relevant static
+configuration layers visible to the version-matched App Server, and the observed
+installed/enabled plugin set. Live Skill revisions do not change it. The snapshot
+is exact for those inputs, not for unobservable state in the triggering Codex
+process.
 
 The v0.1 supported standard-launch envelope requires the same resolved Codex
 instance and CODEX_HOME, with no -p profile or Skill-, plugin-, policy-, or
@@ -845,8 +939,9 @@ HostIntegrationState
 
 Enabling the Codex integration means enabling takeover: there is no separate
 "index only" or passive enabled mode. If a takeover precondition is positively
-known to be broken, including a missing current-generation session enrollment,
-the integration reports degraded rather than silently remaining active.
+known to be broken, including a missing current-generation, current-context
+session enrollment, the integration reports degraded rather than silently
+remaining active.
 Arbitrary overridden launches outside the standard-launch envelope are
 unsupported in v0.1 because the Hook cannot detect them reliably. They may
 produce duplicate delivery, omit a session-only Skill, or route a Skill that the
@@ -865,6 +960,7 @@ References:
 - https://github.com/openai/codex/blob/rust-v0.144.1/codex-rs/config/src/skills_config.rs
 - https://github.com/openai/codex/blob/rust-v0.144.1/codex-rs/app-server-protocol/schema/json/v2/SkillsListParams.json
 - https://github.com/openai/codex/blob/rust-v0.144.1/codex-rs/app-server-protocol/schema/json/v2/SkillsListResponse.json
+- https://github.com/openai/codex/blob/rust-v0.144.1/codex-rs/app-server-protocol/schema/json/ServerNotification.json
 - https://github.com/openai/codex/blob/rust-v0.144.1/codex-rs/app-server/src/request_processors/catalog_processor.rs
 - https://github.com/openai/codex/blob/rust-v0.144.1/codex-rs/hooks/schema/generated/session-start.command.input.schema.json
 - https://github.com/openai/codex/blob/rust-v0.144.1/codex-rs/hooks/schema/generated/user-prompt-submit.command.input.schema.json
@@ -914,12 +1010,14 @@ winnow init --adapter codex uses the following order:
 5. Explains that Winnow will own implicit Skill routing, states the
    standard-launch support envelope, and asks once for permission to update the
    Codex user configuration.
-6. Records whether skills.include_instructions was absent, true, or false, then
-   sets it to false with an atomic, structure-preserving config edit.
-7. After the config edit succeeds, marks the adapter as enabled, advances its
-   takeover_generation, invalidates older session enrollments, and reports that
-   a new Codex startup session is required; existing model context cannot be
-   retracted.
+6. Asks the single writer to persist an enable AdapterTransition containing the
+   exact previous value, desired false value, and a fresh next generation. The
+   writer then applies an atomic, structure-preserving Codex config edit.
+7. Completes or recovers the transition according to section 6.1. Only the final
+   committed state marks the adapter enabled, records edit ownership, publishes
+   the fresh takeover_generation, and invalidates older enrollments. Init then
+   reports that a new Codex startup session is required because existing model
+   context cannot be retracted.
 
 If the behavioral or inventory-observation probe fails, init leaves Codex
 configuration unchanged and does not enable the adapter. The standalone catalog
@@ -927,41 +1025,96 @@ and route CLI may still be used. Winnow never falls back to Source-wide native
 eligibility, editing every Skill, or setting allow_implicit_invocation in Skill
 source files.
 
-Adapter state records the exact config edit it owns. Uninstall offers to restore
-the previous value only when the current value still equals Winnow's owned
-value; a later user edit is never overwritten. If the value was already false,
-Winnow records no ownership and does not restore it.
+Adapter state records the exact config edit it owns. If the value was already
+false, the committed enable transition records no ownership and uninstall does
+not restore it. Every later disable, repair, or uninstall uses the same durable
+compare-before-write protocol; a later user edit is never overwritten.
 
 A user-file value alone is not proof of final model context because profiles,
 project configuration, or session flags may override catalog exposure, native
 inventory, or invocation policy. In a supported standard-launch session, the
 adapter verifies its owned value and every static override layer it can inspect,
-then reports takeover=active only after current-generation enrollment. If a
-known override re-enables the catalog or changes the observed context, the
-adapter reports takeover=degraded and uses the fallback in section 10.2. An
-unobservable command-line override places the launch outside the v0.1 support
-envelope; the limitation covers duplicate delivery, missing Skills, and routing
-against policy that differs from the live session, not only catalog exposure.
+then reports takeover=active only after current-generation, current-context
+enrollment with complete inventory. If a known override re-enables the catalog
+or changes the observed context, the adapter reports takeover=degraded and stops
+native injection. A healthy daemon may still route independently configured
+Sources. An unobservable command-line override places the launch outside the
+v0.1 support envelope; the limitation covers duplicate delivery, missing Skills,
+and routing against policy that differs from the live session, not only catalog
+exposure.
+
+#### App Server inventory lifecycle
+
+The per-user daemon is the sole owner of Codex App Server inventory clients. It
+keeps one initialized, long-lived, version-matched client per host_instance_id
+and tracks the visibility-context inputs and cwd values queried through that
+client. Hooks never spawn an App Server or call skills/list directly on the
+prompt path.
+
+The first observation for a context uses skills/list with forceReload=true.
+Warm reads reuse a complete snapshot published and validated by the current
+daemon/client lifetime; persisted snapshots never become warm authorization
+after either process restarts. On daemon startup, persisted context inputs and
+cwd sets for current-generation enrollments may seed a deduplicated,
+bounded-concurrency background refresh queue only: the daemon recomputes each
+current context and force reloads it before restoring eligibility. The daemon treats
+skills/changed as an invalidation signal. Because the notification carries no
+context identifier, the daemon immediately makes all snapshots from that client
+ineligible for new native routing and re-runs skills/list for every tracked
+current parameter set before publishing replacements. It also watches the
+observable Codex configuration and plugin-state inputs that contribute to
+visibility_context_id and periodically performs a force-reload reconciliation
+to repair missed notifications. A restart-required input change produces a new
+visibility_context_id; the daemon invalidates the old context immediately,
+restarts and initializes the App Server client off the prompt path, and never
+mutates an existing enrollment's context.
+
+App Server exit, protocol failure, version mismatch, or an inventory timeout
+invalidates affected native snapshots and reports takeover=degraded. The daemon
+may restart the client with bounded backoff, but UserPromptSubmit never waits for
+a process launch or full rescan. A later successful complete observation
+restores eligibility only for sessions whose enrollment already names that
+visibility_context_id; other sessions require a new startup enrollment.
+
+For each skills/list response, the adapter records returned errors[] in
+inventory_errors and classifies them with version-gated rules. A localized
+invalid Skill that Codex itself excludes does not make the remaining enumeration
+partial. A scope/root failure, provider failure, or unclassified error sets
+coverage=partial and stops all native injection for that snapshot.
+Configured-only routing may continue through the healthy daemon because its
+authorization is independent.
+
+Snapshot TTLs, inventory deadlines, restart backoff, and reconciliation cadence
+are versioned internal adapter policy in v0.1, not additional user configuration.
 
 ### 8.3 SessionStart
 
 SessionStart:
 
-1. Connects to or ensures the per-user daemon.
-2. Reads the current takeover_generation and the SessionStart source. A startup
-   event creates a SessionTakeoverEnrollment for the current generation. A
-   resume, clear, or compact event may retain an existing matching enrollment
-   but cannot create one for a pre-takeover or otherwise unknown session.
-3. Queries the native Skills reported from cwd in the reproducible App Server
-   context and emits an observation_scope=adapter_observed
-   HostInventorySnapshot containing each observed Skill's path, Source, scope,
-   and invocation policy.
-4. Sends session_id, cwd, workspace root, adapter metadata, capabilities,
-   integration state, and the runtime-issued host_inventory_snapshot_id. The
-   state is active only when enrollment and current generation match.
-5. Asks the daemon to schedule incremental reconciliation of native and
+1. Connects to or starts the per-user daemon within the bounded SessionStart
+   deadline. If no daemon is available, it exits successfully with no enrollment
+   and no model-facing output.
+2. Sends session_id, SessionStart source, cwd, workspace root, adapter metadata,
+   and capabilities to the daemon.
+3. The daemon resolves the host instance and visibility context and supplies a
+   current immutable App Server observation for that context, performing the
+   bounded initial force reload during SessionStart when necessary. The snapshot
+   records coverage and may therefore be present but partial. If no context and
+   snapshot can be established within the deadline, no enrollment is written.
+4. The daemon reads the committed takeover_generation. A startup event creates
+   a SessionTakeoverEnrollment only when the adapter is
+   committed enabled, no transition is pending, and it can name both the current
+   generation and the snapshot's visibility_context_id. A resume, clear, or
+   compact event may retain an enrollment only when both values already match;
+   it cannot create or silently rebind one. The daemon serializes this validation
+   and enrollment write with adapter-state transitions.
+5. The daemon returns integration state and the runtime-issued
+   host_inventory_snapshot_id. State is active only when the adapter has no
+   pending transition, the snapshot is complete, and enrollment, current
+   generation, and visibility context all match exactly.
+6. The daemon schedules incremental reconciliation of native and
    configured Sources.
-6. Normally writes no model-facing output.
+7. The Hook normally writes no model-facing output.
 
 The adapter uses Codex's version-negotiated inventory surface as the authority
 for membership in the adapter-observed context. Source discovery is used only to
@@ -971,11 +1124,19 @@ describes the separate App Server result as session_exact.
 
 For Codex 0.144.1, only startup establishes a new takeover enrollment because it
 is the only supported event known to construct a new session after the current
-generation was enabled. Resume, clear, and compaction preserve an existing
-current-generation enrollment; without one they report
-takeover=degraded/session_not_enrolled and native eligibility is zero until a
-new startup session. A future host guarantee that an event fully reconstructs
-model context under current configuration may admit that event explicitly.
+generation was enabled. Resume, clear, and compact preserve an existing
+enrollment only for the current generation and exact visibility context. Without
+one they report takeover=degraded/session_not_enrolled; a context mismatch
+reports takeover=degraded/visibility_context_changed. Both make native
+eligibility zero until a new startup session. A future host guarantee that an
+event fully reconstructs model context under current configuration may admit
+that event explicitly.
+
+A live-reloadable Skill-content or inventory change publishes a replacement
+snapshot under the same visibility_context_id and does not re-enroll the
+session. A cwd, relevant restart-required static configuration, installed plugin
+set, or other reproducible input change that alters visibility_context_id never
+reuses the old enrollment, even when takeover_generation is unchanged.
 
 The design does not depend on a session-end event for cleanup. Enrollment
 records remain valid only for their generation and are removed when that
@@ -990,29 +1151,38 @@ remain active asynchronously.
 UserPromptSubmit:
 
 1. Parses prompt, session_id, cwd, and explicit Skill references.
-2. Resolves the current takeover_generation and session enrollment. A missing or
-   older enrollment sets takeover=degraded and native eligibility to zero.
-3. Through the daemon, refreshes the adapter-observed HostInventorySnapshot when
-   cwd, observed host inventory, or observed policy has changed and includes its
-   snapshot_id. A missing or expired snapshot makes native locations ineligible
-   for that request.
-4. Adds prior deliveries as weak routing hints for continuation prompts.
-5. Requests a RoutingPlan from the daemon.
-6. If the daemon is unavailable, uses the short read-only fallback only for
-   configured-only locations; persisted native snapshots are not eligible.
-7. Renders a DeliveryPlan into additional developer context.
-8. Exits successfully without stdout on abstention or implicit failure.
+2. Sends one bounded request to the already-running daemon. If the daemon is
+   unavailable or times out, the Hook does not read index.db or adapter state,
+   produces no RoutingPlan or additional context, and exits successfully.
+3. The daemon loads the current committed adapter state and validates the
+   session enrollment. A pending transition, missing or older generation, host
+   instance mismatch, or visibility-context mismatch sets takeover=degraded and
+   native eligibility to zero; it never rewrites the enrollment.
+4. The daemon selects a complete, unexpired HostInventorySnapshot whose host
+   instance and visibility_context_id exactly match both the enrollment and the
+   request's currently reproducible context. It may use a replacement published
+   after a live inventory change only when that context identifier is unchanged.
+   A missing, partial, expired, or different-context snapshot makes every native
+   location ineligible for the request.
+5. Adds prior deliveries as weak routing hints, applies the current valid
+   configured-Source authorization, and requests a RoutingPlan from the daemon.
+6. Renders the resulting DeliveryPlan into additional developer context.
+7. Exits successfully without stdout on abstention or implicit failure.
 
 Every request also carries the current takeover state and reasons. A successfully
-enabled, current-generation startup session in the supported launch envelope is
-active by default; a detectable broken precondition or missing enrollment
-degrades it. Global adapter enablement alone never enrolls an existing session.
+enabled startup session in the supported launch envelope is active by default
+only while its generation and visibility context still match and its inventory
+is complete. A detectable broken precondition, missing enrollment, or changed
+context degrades it. Global adapter enablement alone never enrolls an existing
+session.
 
 The daemon request has a 500 ms routing budget and is expected to meet the
-200 ms warm-route P95 release gate. The Hook has a two-second hard timeout for
-startup and fallback cases. It does not use asynchronous Hook execution and
-does not rely on Hook matcher filtering. It also assumes no execution order
-relative to other matching Hooks.
+200 ms warm-route P95 release gate. The Hook entrypoint has a two-second outer
+hard timeout for bounded startup, IPC, and cleanup. SessionStart may start the
+daemon; UserPromptSubmit never starts the daemon, an App Server, or a one-shot
+router. The adapter does not use asynchronous Hook execution, rely on Hook
+matcher filtering, or assume an execution order relative to other matching
+Hooks.
 
 ### 8.5 Explicit references
 
@@ -1035,9 +1205,11 @@ delivery policy:
 - relevance_score >= candidate_threshold: compact candidate manifest.
 - lower score or error: no output.
 
-Takeover performs this delivery by default after init. With takeover=degraded
-or inactive, native locations are not injected and only configured-only
-locations use direct delivery.
+Takeover performs this delivery by default after init. With takeover=degraded,
+native locations are not injected; configured-only locations may still use
+direct delivery while the daemon is healthy and has loaded the current valid
+configuration, except during uninstall. With takeover=inactive, the Hook emits
+no implicit Winnow delivery.
 
 For implicit routing, approval_required, unreadable, and unknown paths are never
 emitted merely to trigger a new approval or a failed read. The adapter may use
@@ -1074,7 +1246,9 @@ path = "/path/to/skills"
 path = "/another/path/to/skills"
 ~~~~
 
-An empty file is valid when native Sources are sufficient.
+An absent or empty file is valid and means that there are no additional
+configured Sources; deleting the file therefore revokes all configured
+memberships.
 
 There is no user-visible schema version in v0.1. A future incompatible schema
 can introduce schema_version=2; absence means the original schema. Parsers
@@ -1093,8 +1267,26 @@ not Winnow routing configuration.
 
 Configured memberships have no indexed-but-disabled, trusted, explicit-only,
 or blocked states in v0.1. Remove a configured path to remove that membership.
-Host membership and request eligibility are controlled by exact adapter
-inventory snapshots, not by user-configurable Source states.
+Configured authorization comes only from the current valid config loaded by the
+daemon. Native request eligibility instead requires a complete named adapter
+inventory snapshot plus a matching session enrollment; a discovered host Source
+root is not authorization by itself.
+
+The daemon watches config.toml and performs a lightweight file fingerprint check
+before accepting each routing request, so a missed watcher event cannot preserve
+a removed Source authorization. A valid changed file atomically replaces the
+in-memory authorization set before routing: removed paths are immediately
+ineligible even if their derived records remain, while added paths become
+eligible only after a complete catalog generation indexes them. If a changed
+file cannot be fingerprinted or read, or if its current contents are invalid,
+doctor reports the error and all configured-only implicit routing fails closed
+until a valid configuration is loaded; indexed records from the previous file
+do not retain authorization.
+
+Each accepted request binds to an immutable normalized authorization set and
+records its source_authorization_fingerprint in RoutingPlan. Config formatting
+changes that preserve the same canonical path set do not change that
+fingerprint.
 
 ### 9.2 Host-native Skill lifecycle
 
@@ -1116,20 +1308,22 @@ The runtime watches a host-only Source while at least one unexpired inventory
 snapshot contains a Skill from it. When the final such snapshot expires, all
 host-only Skills from that Source become ineligible, its watcher may stop, and
 derived records may be garbage-collected later. Configured membership keeps the
-Source watched and its valid Skills globally eligible independently of
-host-context leases.
+Source watched and its valid Skills eligible through normal daemon routing
+independently of host-context leases.
 
 If a user additionally configures a directory that is already native, the same
-canonical source_id gains configured membership. It becomes globally eligible
-through that membership, but scanning, artifacts, locations, duplicate groups,
-and conflict groups remain unified. source list and explain show both origins.
+canonical source_id gains configured membership. Its valid Skills become
+eligible in every request handled by a healthy daemon with that current
+authorization, but scanning, artifacts, locations, duplicate groups, and
+conflict groups remain unified. source list and explain show both origins.
 
 Host-native reference syntax remains delegated to Codex and can appear in
 explain output as delegated_to_host. Winnow does not claim that the reference
 resolved or activated. Implicit native matches, by contrast, are ordinary
 Winnow routing candidates whenever takeover=active. Enabling the adapter selects
 takeover by default and requests suppression of Codex's automatic model-visible
-catalog; only sessions enrolled in the resulting generation become active.
+catalog; only sessions enrolled in the resulting generation and exact visibility
+context, with complete inventory, become active.
 
 ### 9.3 CLI
 
@@ -1148,14 +1342,20 @@ winnow doctor
 After setup, ordinary operation is automatic. Users do not run sync or reindex
 after editing or externally synchronizing Skill files.
 
-uninstall performs the compare-before-restore flow for host configuration
-and invalidates the current takeover generation before removing the Codex
-integration. Restore-before-removal ensures that newly started Codex sessions
-regain the native catalog; an already running session may still require restart
-because its model context cannot be rewritten. Winnow never deletes or edits
-Skill directories or additional Source configuration. source remove deletes
-only configured membership; a directory that remains host-visible stays
-cataloged under its native membership.
+uninstall asks the single writer to persist an uninstall AdapterTransition before
+changing host configuration. A pending uninstall immediately suppresses every
+implicit Winnow delivery. The writer compare-restores only a value Winnow owns,
+commits the adapter disabled with a fresh invalidating generation, and then
+idempotently removes the Plugin and Hook before clearing the transition. If
+interrupted, startup recovery completes or cancels the transition from its
+durable phase and the observed host document; a concurrent third document or
+value is never overwritten, blocks integration removal, and requires explicit
+repair. When Winnow owns the suppression edit, this ordering lets newly started
+Codex sessions regain the native catalog. An already running session may still
+require restart because its model context cannot be rewritten. Winnow never
+deletes or edits Skill directories or additional Source configuration. source
+remove deletes only configured membership; a directory that remains
+host-visible stays cataloged under its native membership.
 
 ### 9.4 Platform directories
 
@@ -1172,15 +1372,15 @@ The shared runtime location is not nested under any host's plugin directory.
 
 ### 10.1 Fail-open behavior
 
+Prompt Hook failure behavior is:
+
 ~~~~text
 Daemon available
-  -> route using current catalog generation and named inventory snapshot
+  -> validate current config, adapter state, enrollment, and inventory context
+  -> route using one immutable catalog generation and eligible named snapshot
 
-Daemon unavailable
-  -> route configured-only locations through the last complete read-only catalog
-  -> set host-native eligibility to zero even if an inventory snapshot persists
-
-Read-only catalog unavailable or timeout
+Daemon unavailable or Hook deadline exceeded
+  -> do not read persisted catalog, adapter state, or inventory snapshots
   -> emit nothing
   -> allow Codex to continue without implicit Skill delivery
   -> preserve explicit native Skill invocation
@@ -1196,25 +1396,42 @@ host's automatic catalog suppression has been requested.
 - Reranker failure: use pre-rerank ordering.
 - Embedding failure: use BM25/FTS.
 - BM25/FTS or catalog failure: abstain.
-- Database corruption: rebuild from the filesystem.
+- Database corruption: the daemon abstains while rebuilding from the filesystem;
+  no prompt Hook performs the rebuild.
 - Missing configured Source: exclude it until it reappears; keep its
   configuration.
+- Changed, unreadable, or invalid configuration: fail closed for configured-only
+  implicit routing until the daemon loads a valid current authorization set.
 - Missing or expired HostInventorySnapshot: exclude all host-native locations
   for that request; configured membership and other contexts remain unchanged.
-- Daemon unavailable: ignore persisted HostInventorySnapshots for authorization
-  and continue read-only routing only for configured-only locations.
-- Missing or stale SessionTakeoverEnrollment: report takeover=degraded and
-  exclude host-native locations until a new startup session enrolls in the
-  current generation.
+- Partial HostInventorySnapshot or App Server inventory failure: report
+  takeover=degraded and exclude every host-native location for that context.
+- Prompt Hook with daemon unavailable: perform no implicit routing, including
+  configured-only routing, regardless of persisted state.
+- Missing, stale, or different-context SessionTakeoverEnrollment: report
+  takeover=degraded and exclude host-native locations until a new startup
+  session enrolls in the current generation and visibility context.
+- Pending or conflicted AdapterTransition: report takeover=degraded and exclude
+  host-native locations until recovery or explicit repair completes; a pending
+  uninstall excludes configured-only delivery too.
 - Known suppression-config conflict or other takeover-precondition failure:
   report takeover=degraded, stop host-native injection, and continue direct
-  delivery only for configured-only candidates.
+  delivery only for configured-only candidates through a healthy daemon.
 
 ### 10.3 Concurrency
 
 - Many sessions may read one immutable generation concurrently.
-- One process owns the writer lease.
-- Watcher, reconciliation, and one-shot CLI updates use the same write service.
+- The daemon is the sole normal writer for catalog generations, adapter state,
+  enrollments, and transitions. An explicit CLI operation may use the same write
+  service only after proving the daemon unavailable and acquiring the one writer
+  lease.
+- Prompt Hooks never write persistent state directly. SessionStart sends an
+  enrollment request to the daemon, which serializes it with adapter transitions
+  and atomically replaces the owner-only state file.
+- Watcher, configuration reload, reconciliation, transition recovery, and
+  one-shot CLI updates use the same write service and lease.
+- The daemon alone owns initialized App Server clients and publishes their
+  immutable observations; Hooks are only bounded IPC clients.
 - Concurrent visibility contexts share artifacts but not host Skill
   eligibility or effective invocation policy.
 - No routing path writes into a Source or native host Skill directory.
@@ -1224,7 +1441,11 @@ host's automatic catalog suppression has been requested.
 v0.1 sends no remote telemetry. Local decision records contain:
 
 - request_id
+- adapter_id and host_instance_id
 - hashed session identifier
+- takeover_generation, takeover state, and reasons
+- visibility_context_id, host_inventory_snapshot_id, and coverage
+- source_authorization_fingerprint, not config contents
 - catalog_generation
 - selected artifact IDs
 - relevance scores
@@ -1240,11 +1461,18 @@ only because the user explicitly supplied it for local diagnosis.
 doctor reports:
 
 - Adapter and Hook installation state.
-- Current takeover generation and state, its reasons, session-enrollment status,
+- Current takeover generation and state, pending or conflicted transition,
+  session enrollment's generation and visibility context, mismatch reasons,
   known suppression-config conflicts, and whether a new startup session is
   required.
 - Native inventory coverage, observation scope, active visibility contexts, and
-  the Codex standard-launch boundary: arbitrary profile and command-line
+  inventory errors by classification.
+- App Server client version, lifecycle state, last successful list, last
+  skills/changed invalidation, restart/backoff state, and force-reload
+  reconciliation result.
+- Current config fingerprint and parse state, including whether configured-only
+  routing is conservatively disabled.
+- The Codex standard-launch boundary: arbitrary profile and command-line
   overrides are not observable from the Hook and may affect inventory, policy,
   and catalog exposure.
 - Daemon and catalog availability.
@@ -1336,10 +1564,18 @@ routing_policy_version, lexical_analyzer_version, and benchmark_version.
 - Exact duplicate and conflict grouping.
 - Adapter-specific explicit and implicit InvocationPolicy filtering.
 - Request-visible location filtering before lexical candidate generation.
+- Canonical configured-Source authorization fingerprints: formatting-only
+  changes are stable, while path additions and removals change the fingerprint.
 - Exact Skill-level filtering when one native Source contains a mixture of
   visible, absent, implicit-denied, and explicit-denied Skills.
 - Missing or expired HostInventorySnapshot narrows native eligibility to zero
   without falling forward to another context's latest snapshot.
+- SessionTakeoverEnrollment authorizes native routing only when host instance,
+  takeover generation, and visibility_context_id all match the request's
+  complete snapshot; no code path silently rebinds an enrollment.
+- Inventory error classification: localized invalid Skills can leave coverage
+  complete, while inaccessible scopes, provider failures, and unknown errors
+  force coverage partial and native abstention.
 - An adapter_observed HostInventorySnapshot is never promoted to session_exact,
   and its visibility_context_id changes when any reproducible observation input
   changes.
@@ -1362,6 +1598,10 @@ routing_policy_version, lexical_analyzer_version, and benchmark_version.
 - Invalid SKILL.md revisions.
 - Source disappearance and recovery.
 - Reconciliation after simulated watcher loss.
+- Config watcher loss followed by route-time fingerprint detection, immediate
+  Source-removal and config-deletion revocation, delayed authorization of
+  additions until indexing, and fail-closed behavior for unreadable or invalid
+  current config.
 - Configured Source applicability across different workspace roots.
 - Automatic ingestion of system, admin, user, repository, and installed-plugin
   native Skill fixtures and their supporting Sources.
@@ -1371,12 +1611,26 @@ routing_policy_version, lexical_analyzer_version, and benchmark_version.
 
 ### 12.3 Runtime tests
 
-- Daemon and one-shot semantic equivalence.
-- Concurrent readers and a single writer.
-- Generation snapshot isolation.
-- Daemon crash recovery: the read-only path retains configured-only routing but
-  excludes every host-native location even when an unexpired inventory snapshot
-  remains in index.db.
+- Daemon and explicit one-shot CLI application-service equivalence.
+- Concurrent readers and one writer shared by catalog, adapter-state,
+  enrollment, and transition updates.
+- Catalog-generation, configured-authorization, and inventory-snapshot isolation
+  across concurrent routing requests.
+- Daemon outage or Hook timeout produces zero implicit delivery for native and
+  configured-only locations even when complete catalog and inventory snapshots
+  remain on disk.
+- Removing a configured Source while the daemon is unavailable cannot authorize
+  it through old persisted state; daemon restart loads the current config before
+  accepting a route.
+- Crash injection before and after every AdapterTransition phase: an unapplied
+  compare value cancels safely, an applied desired value completes safely, a
+  third-party document or value is never overwritten, and repeated recovery is
+  idempotent. The matrix includes state-only operations where
+  host_write_required=false and crashes between durable file flushes, renames,
+  phase updates, adapter-state commit, and integration removal.
+- Pending and conflicted transitions keep takeover degraded; simultaneous
+  SessionStart events are serialized without lost enrollments or enrollment
+  across a transition boundary.
 - Missing or corrupt adapter state never recreates active takeover or reuses a
   generation; repair creates a new generation and requires a new startup
   session.
@@ -1398,28 +1652,48 @@ routing_policy_version, lexical_analyzer_version, and benchmark_version.
 - Codex App Server inventory is labeled adapter_observed, keyed by the resolved
   host instance and reproducible context inputs, and never claimed to be the
   Hook session's exact inventory.
+- One long-lived, initialized App Server client per host instance serves daemon
+  inventory; UserPromptSubmit never spawns a process or invokes skills/list.
+- Daemon or App Server restart treats persisted inventory as cold and requires a
+  fresh force-reloaded observation before native routing resumes; persisted
+  context parameters may seed background refresh but never authorize the first
+  post-restart prompt.
+- skills/changed immediately invalidates every snapshot from that client,
+  re-lists each tracked current parameter set, and publishes replacements only
+  after complete enumeration.
+- App Server exit, timeout, protocol/version failure, and bounded restart backoff
+  degrade native routing without delaying or blocking the user's prompt.
+- Codex inventory errors are preserved and conservatively classified: localized
+  invalid Skills may be excluded individually, while scope/root/provider or
+  unknown failures make coverage partial.
 - Standard launches match the controlled App Server fixture; -p and relevant -c
   overrides are documented as outside the v0.1 envelope and are not reduced to
   a catalog-only duplicate-risk claim.
 - Codex enabled and allow_implicit_invocation policy parity without modifying
   Skill files.
-- Atomic Codex config edit, ownership recording, compare-before-restore,
-  takeover-generation advance, older-enrollment invalidation, and new-startup-
-  session notice.
+- Durable Codex config/adapter-state transitions, ownership recording,
+  compare-before-restore, takeover-generation advance, older-enrollment
+  invalidation, crash recovery, concurrent-user-edit preservation, and
+  new-startup-session notice.
 - Refusal to suppress the host catalog while the Hook is disabled or untrusted,
-  plus restore-before-removal uninstall ordering.
+  plus transition-backed restore-before-removal uninstall ordering and recovery.
 - Automatic catalog absent while explicit native Skill invocation remains
   available.
 - SessionStart publishes immutable, visibility-scoped HostInventorySnapshots
-  containing exact observed Skill entries, observed policies, and the correct
-  observation scope.
+  containing exact observed Skill entries, observed policies, coverage, errors,
+  and the correct observation scope, then enrolls startup in that exact context.
 - Concurrent Codex sessions in different repositories do not exchange native
   Skill paths or metadata.
-- A startup session enrolled in the current takeover generation defaults to
-  takeover=active and routes host-native Skills without a second mode switch.
+- A startup session enrolled in the current takeover generation and exact
+  visibility context defaults to takeover=active only with complete inventory
+  and routes host-native Skills without a second mode switch.
 - A pre-takeover session and an unenrolled resume, clear, or compact event report
   session_not_enrolled and never inject host-native Skills; a resume, clear, or
-  compact event with an existing current-generation enrollment preserves it.
+  compact event preserves an enrollment only when its current generation and
+  visibility context both match.
+- Live-reloadable Skill changes replace the snapshot under the same visibility
+  context, while cwd, restart-required configuration, or plugin-state changes
+  create a new context, degrade the old session, and never rebind it silently.
 - Re-enable, suppression-conflict recovery, and takeover-affecting adapter
   upgrades advance the generation and invalidate older sessions.
 - A known suppression-config conflict reports takeover=degraded and stops
@@ -1441,12 +1715,13 @@ Skill activation because Codex does not expose that signal.
 
 v0.1 supports macOS and Linux and includes:
 
-- Exact host-native Skill inventories plus user-configured additional local
-  Sources.
+- Exact Skill-level observations for adapter visibility contexts plus
+  user-configured additional local Sources; session-exact inventory is claimed
+  only when a host binds its inventory API to that session.
 - SKILL.md validation and incremental indexing.
 - Exact deduplication and conflict detection.
 - SQLite FTS5/BM25 routing with a versioned multilingual lexical analyzer.
-- Daemon and one-shot runtime.
+- Daemon runtime plus deterministic one-shot CLI operations.
 - Generic adapter contracts.
 - Codex Plugin and Hooks.
 - Explain and doctor commands.
@@ -1474,12 +1749,22 @@ The release is complete only when:
    HostInventorySnapshots.
 4. Source directories remain read-only in every test.
 5. Internal failures do not block Codex prompts.
-6. doctor identifies Hook, daemon, Source, and index failures.
+6. doctor identifies Hook, daemon, App Server, inventory, transition, config,
+   Source, and index failures.
 7. Installation and removal are verified on macOS and Linux.
-8. No daemonless path authorizes a host-native Skill from a persisted inventory
-   snapshot.
-9. Only sessions enrolled in the current takeover generation receive implicit
+8. No daemonless prompt-Hook path performs implicit routing for either native or
+   configured-only Skills from persisted state.
+9. Only sessions enrolled in the current takeover generation and exact
+   visibility context, with a complete eligible snapshot, receive implicit
    host-native delivery.
+10. Every enable, disable, repair, and uninstall config/state transition recovers
+    idempotently from each crash point and never overwrites a concurrent user
+    edit.
+11. App Server notification, error, exit, version-mismatch, and restart behavior
+    pass lifecycle tests without starting inventory work on UserPromptSubmit.
+12. Route-time config verification and source_authorization_fingerprint tests
+    prove that Source removal, config deletion, unreadable/invalid config, and a
+    missed watcher event never retain authorization from index.db.
 
 ## 14. Future evolution
 
