@@ -659,8 +659,13 @@ publishes a risk-coverage curve:
   risk level.
 
 The accepted error bound is satisfied first; coverage is then maximized without
-relaxing it. Clear positive and explicit-reference regression fixtures require
-the exact expected result. Ambiguous cases report coverage separately.
+relaxing it. Clear single- and multi-Skill regression fixtures are end-to-end:
+each starts from the original user prompt in a clean Codex session, must cause
+Codex to call `route_skills`, and must load the exact expected Skill set. A
+required-router miss is a release failure even when Winnow itself made no
+decision. Explicit-reference fixtures must load the exact referenced Skill
+through Codex's native explicit path and need not call Winnow. Ambiguous cases
+report coverage separately and may abstain.
 
 Router invocation and router selection are measured separately:
 
